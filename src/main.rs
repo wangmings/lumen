@@ -26,10 +26,6 @@ use theme::{srgb, Theme};
 
 const TITLE_H: f32 = 0.0;
 const TAB_H: f32 = 26.0;
-const PAD_L: f32 = 22.0;
-const PAD_R: f32 = 12.0;
-const PAD_T: f32 = 24.0;
-const PAD_B: f32 = 12.0;
 
 pub enum Msg {
     Data(u64, Vec<u8>),
@@ -136,12 +132,19 @@ impl Lumen {
         let title_h = TITLE_H * s;
         let tab_h = TAB_H * s;
         let content_top = title_h + tab_h;
-        let pad_l = PAD_L * s;
-        let pad_t = PAD_T * s;
-        let cell_w = self.font.cell_w;
-        let cell_h = self.font.cell_h;
-        let cols = (((w - pad_l - PAD_R * s) / cell_w).floor() as i64).max(10) as u16;
-        let rows = (((h - content_top - pad_t - PAD_B * s) / cell_h).floor() as i64).max(4) as u16;
+        let pad = 6.0 * s;
+        let pad_l = 8.0 * s;
+        let pad_t = pad;
+
+        // Fit an integer number of cells inside the fixed insets, then stretch
+        // the cell pitch so the margins stay exact (left 8, other sides 6).
+        let avail_w = (w - pad_l - pad).max(1.0);
+        let cols = ((avail_w / self.font.cell_w).floor() as i64).max(10) as u16;
+        let cell_w = avail_w / cols as f32;
+
+        let avail_h = (h - content_top - pad * 2.0).max(1.0);
+        let rows = ((avail_h / self.font.cell_h).floor() as i64).max(4) as u16;
+        let cell_h = avail_h / rows as f32;
         Layout {
             w,
             h,
@@ -162,8 +165,8 @@ impl Lumen {
         let layout = self.layout();
         if (layout.rows, layout.cols) != self.grid {
             self.grid = (layout.rows, layout.cols);
-            let cw = self.font.cell_w.max(1.0) as u32;
-            let ch = self.font.cell_h.max(1.0) as u32;
+            let cw = layout.cell_w.max(1.0) as u32;
+            let ch = layout.cell_h.max(1.0) as u32;
             for tab in &mut self.tabs {
                 tab.session.resize(layout.rows, layout.cols, cw, ch);
             }
@@ -179,8 +182,9 @@ impl Lumen {
         let (rows, cols) = self.grid;
         let id = self.next_id;
         self.next_id += 1;
-        let cw = self.font.cell_w.max(1.0) as u32;
-        let ch = self.font.cell_h.max(1.0) as u32;
+        let layout = self.layout();
+        let cw = layout.cell_w.max(1.0) as u32;
+        let ch = layout.cell_h.max(1.0) as u32;
         match Session::open(id, rows, cols, cw, ch, self.proxy.clone()) {
             Ok(session) => {
                 self.tabs.push(Tab { id, session });
@@ -424,12 +428,16 @@ impl Lumen {
         let layout = self.layout();
         if (layout.rows, layout.cols) != self.grid {
             self.grid = (layout.rows, layout.cols);
-            let cw = self.font.cell_w.max(1.0) as u32;
-            let ch = self.font.cell_h.max(1.0) as u32;
+            let cw = layout.cell_w.max(1.0) as u32;
+            let ch = layout.cell_h.max(1.0) as u32;
             for tab in &mut self.tabs {
                 tab.session.resize(layout.rows, layout.cols, cw, ch);
             }
         }
+
+        let ascent = self.font.ascent_at(self.font.px);
+        let descent = self.font.descent_at(self.font.px);
+        let baseline_offset = ((layout.cell_h - (ascent + descent)) * 0.5 + ascent).round();
 
         let s = layout.s;
         let mut rects: Vec<RectInstance> = Vec::with_capacity(256);
@@ -643,7 +651,7 @@ impl Lumen {
                         (false, true) => 2,
                         _ => 0,
                     };
-                    let baseline = y + self.font.baseline;
+                    let baseline = y + baseline_offset;
                     if !cell.text.is_empty() && !cell.invisible() {
                         if let Some(ch) = cell.text.chars().next() {
                             if ch != ' ' {
@@ -1095,9 +1103,10 @@ impl Lumen {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        let cell_h = self.layout().cell_h;
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, y) => y,
-            MouseScrollDelta::PixelDelta(p) => (p.y as f32) / self.font.cell_h,
+            MouseScrollDelta::PixelDelta(p) => (p.y as f32) / cell_h,
         };
         let step = (lines * 2.0).round() as i32;
         if step == 0 {
