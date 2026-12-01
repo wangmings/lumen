@@ -25,7 +25,7 @@ use terminal::{CellColor, CursorStyle};
 use theme::{srgb, Theme};
 
 const TITLE_H: f32 = 0.0;
-const TAB_H: f32 = 40.0;
+const TAB_H: f32 = 26.0;
 const PAD_L: f32 = 22.0;
 const PAD_R: f32 = 12.0;
 const PAD_T: f32 = 24.0;
@@ -436,34 +436,34 @@ impl Lumen {
 
         // ---- tab strip -------------------------------------------------
         let tab_px = (14.5 * s).round();
-        let pill_y = layout.title_h + 5.0 * s;
-        let pill_h = 30.0 * s;
-        let mut x = 12.0 * s;
+        let pill_h = layout.tab_h;
+        let pill_y = layout.title_h;
+        let mut x = 8.0 * s;
         let mut hit_tabs: Vec<(usize, f32, f32)> = Vec::new();
         let mut close_rects: Vec<(usize, f32, f32)> = Vec::new();
+        let mut tab_boundaries: Vec<f32> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             let label = format!("{}: {}", i + 1, tab.session.title);
             let label_w = self.font.text_width(&label, tab_px);
-            let tab_w = (label_w + 46.0 * s).max(86.0 * s);
+            let tab_w = (label_w + 38.0 * s).max(80.0 * s);
             let is_active = i == self.active;
             let hovered = i == self.tab_hover;
             if is_active || hovered {
-                rects.push(round(
-                    [x, pill_y, tab_w, pill_h],
-                    if is_active {
-                        self.theme.tab_active
-                    } else {
-                        self.theme.tab_hover
-                    },
-                    7.0 * s,
-                ));
+                let bg = if is_active {
+                    self.theme.tab_active
+                } else {
+                    self.theme.tab_hover
+                };
+                let radius = 6.0 * s;
+                // Top corners rounded, bottom corners square: the tab sits
+                // flush on the terminal area below it.
+                rects.push(round([x, pill_y, tab_w, pill_h], bg, radius));
+                rects.push(solid([x, pill_y + pill_h - radius, tab_w, radius], bg));
             }
-            let color = if is_active {
-                self.theme.tab_text
-            } else {
-                self.theme.tab_text_dim
-            };
-            let tx = x + 12.0 * s;
+            // Keep the label colour identical across active/inactive tabs;
+            // the pill background alone indicates the active tab.
+            let color = self.theme.tab_text;
+            let tx = x + 10.0 * s;
             let base = pill_y
                 + (pill_h + self.font.ascent_at(tab_px) - self.font.descent_at(tab_px)) * 0.5;
             push_text(
@@ -477,9 +477,9 @@ impl Lumen {
                 color,
             );
             // close affordance
-            let cx = x + tab_w - 18.0 * s;
+            let cx = x + tab_w - 16.0 * s;
             let cy = pill_y + pill_h * 0.5;
-            let glyph_px = (11.5 * s).round();
+            let glyph_px = (15.0 * s).round();
             let gm = self.font.glyph(0, '✕', glyph_px);
             if let Some(g) = gm {
                 if g.w > 0.0 {
@@ -495,14 +495,47 @@ impl Lumen {
                 }
             }
             hit_tabs.push((i, x, x + tab_w));
-            close_rects.push((i, cx - 10.0 * s, cx + 10.0 * s));
-            x += tab_w + 6.0 * s;
+            close_rects.push((i, cx - 9.0 * s, cx + 9.0 * s));
+            if i + 1 < self.tabs.len() {
+                tab_boundaries.push(x + tab_w);
+            }
+            x += tab_w;
+        }
+
+        // Faint separators at tab boundaries: a short, centred line that
+        // sits just left of the next tab so it never cuts into the active
+        // tab's background.
+        let div_h = pill_h * 0.6;
+        let div_y = pill_y + (pill_h - div_h) * 0.5;
+        let div_w = (0.6 * s).max(1.0);
+        for bx in tab_boundaries {
+            rects.push(solid(
+                [bx - div_w - 0.5 * s, div_y, div_w, div_h],
+                self.theme.tab_divider,
+            ));
+        }
+
+        // Separators are drawn after the tabs so they sit between labels, but
+        // the selected tab's surface must win: repaint it last so no divider
+        // colour is visible on top of it.
+        if let Some(&(_, ax0, ax1)) = hit_tabs.iter().find(|(i, _, _)| *i == self.active) {
+            let radius = 6.0 * s;
+            rects.push(round(
+                [ax0, pill_y, ax1 - ax0, pill_h],
+                self.theme.tab_active,
+                radius,
+            ));
+            rects.push(solid(
+                [ax0, pill_y + pill_h - radius, ax1 - ax0, radius],
+                self.theme.tab_active,
+            ));
         }
 
         // plus button
-        let plus_size = 30.0 * s;
-        let plus_x = x + 2.0 * s;
-        let plus_rect = [plus_x, pill_y, plus_size, plus_size];
+        let plus_size = 16.0 * s;
+        let plus_y = layout.title_h + (layout.tab_h - plus_size) * 0.5;
+        let plus_x = x + 6.0 * s;
+        let plus_rect = [plus_x, plus_y, plus_size, plus_size];
         let plus_bg = if self.plus_hover {
             srgb(0x3d4040, 1.0)
         } else {
@@ -511,11 +544,11 @@ impl Lumen {
         rects.push(RectInstance {
             rect: plus_rect,
             color: plus_bg,
-            params: [7.0 * s, 1.0 * s, 0.0, 0.0],
+            params: [4.0 * s, 1.0 * s, 0.0, 0.0],
             border_color: self.theme.plus_border,
         });
-        let plus_px = (18.0 * s).round();
-        let (pw, pbase) = self.ui_text_center("+", plus_px, pill_y, pill_h);
+        let plus_px = (12.0 * s).round();
+        let (pw, pbase) = self.ui_text_center("+", plus_px, plus_y, plus_size);
         push_text(
             &mut self.font,
             &mut texts,
@@ -713,16 +746,17 @@ impl Lumen {
         let mut tab_hover = usize::MAX;
         let mut close_hover = usize::MAX;
         let tab_px = (14.5 * layout.s).round();
-        let mut x = 12.0 * layout.s;
+        let mut x = 8.0 * layout.s;
         for (i, tab) in self.tabs.iter().enumerate() {
             let label = format!("{}: {}", i + 1, tab.session.title);
             let label_w = self.font.text_width(&label, tab_px);
-            let tab_w = (label_w + 46.0 * layout.s).max(86.0 * layout.s);
-            let y0 = layout.title_h + 5.0 * layout.s;
-            if my >= y0 && my <= y0 + 30.0 * layout.s && mx >= x && mx <= x + tab_w {
+            let tab_w = (label_w + 38.0 * layout.s).max(80.0 * layout.s);
+            let pill_h = layout.tab_h;
+            let y0 = layout.title_h;
+            if my >= y0 && my <= y0 + pill_h && mx >= x && mx <= x + tab_w {
                 tab_hover = i;
             }
-            x += tab_w + 6.0 * layout.s;
+            x += tab_w;
         }
         for &(i, x0, x1) in close_rects {
             if mx >= x0 && mx <= x1 && my >= layout.title_h && my <= layout.content_top {
@@ -876,29 +910,31 @@ impl Lumen {
         }
         if my < layout.content_top {
             let tab_px = (14.5 * layout.s).round();
-            let mut x = 12.0 * layout.s;
+            let mut x = 8.0 * layout.s;
             let mut action: Option<(u8, usize)> = None;
             for (i, tab) in self.tabs.iter().enumerate() {
                 let label = format!("{}: {}", i + 1, tab.session.title);
                 let label_w = self.font.text_width(&label, tab_px);
-                let tab_w = (label_w + 46.0 * layout.s).max(86.0 * layout.s);
-                let close_cx = x + tab_w - 20.0 * layout.s;
+                let tab_w = (label_w + 38.0 * layout.s).max(80.0 * layout.s);
+                let close_cx = x + tab_w - 16.0 * layout.s;
                 if mx >= x && mx <= x + tab_w {
-                    if (mx - close_cx).abs() <= 10.0 * layout.s {
+                    if (mx - close_cx).abs() <= 9.0 * layout.s {
                         action = Some((1, i));
                     } else {
                         action = Some((0, i));
                     }
                     break;
                 }
-                x += tab_w + 6.0 * layout.s;
+                x += tab_w;
             }
-            let plus_x = x + 2.0 * layout.s;
+            let plus_size = 16.0 * layout.s;
+            let plus_y = layout.title_h + (layout.tab_h - plus_size) * 0.5;
+            let plus_x = x + 6.0 * layout.s;
             if action.is_none()
                 && mx >= plus_x
-                && mx <= plus_x + 30.0 * layout.s
-                && my >= layout.title_h + 5.0 * layout.s
-                && my <= layout.title_h + 35.0 * layout.s
+                && mx <= plus_x + plus_size
+                && my >= plus_y
+                && my <= plus_y + plus_size
             {
                 self.new_tab(el);
                 return;
@@ -1112,22 +1148,19 @@ impl ApplicationHandler<Msg> for Lumen {
                 }
                 let mut close_rects = Vec::new();
                 let tab_px = (14.5 * layout.s).round();
-                let mut x = 12.0 * layout.s;
+                let mut x = 8.0 * layout.s;
                 for (i, tab) in self.tabs.iter().enumerate() {
                     let label = format!("{}: {}", i + 1, tab.session.title);
                     let label_w = self.font.text_width(&label, tab_px);
-                    let tab_w = (label_w + 46.0 * layout.s).max(86.0 * layout.s);
-                    let cx = x + tab_w - 18.0 * layout.s;
-                    close_rects.push((i, cx - 10.0 * layout.s, cx + 10.0 * layout.s));
-                    x += tab_w + 6.0 * layout.s;
+                    let tab_w = (label_w + 38.0 * layout.s).max(80.0 * layout.s);
+                    let cx = x + tab_w - 16.0 * layout.s;
+                    close_rects.push((i, cx - 9.0 * layout.s, cx + 9.0 * layout.s));
+                    x += tab_w;
                 }
-                let plus_x = x + 2.0 * layout.s;
-                let plus = [
-                    plus_x,
-                    layout.title_h + 5.0 * layout.s,
-                    30.0 * layout.s,
-                    30.0 * layout.s,
-                ];
+                let plus_size = 16.0 * layout.s;
+                let plus_y = layout.title_h + (layout.tab_h - plus_size) * 0.5;
+                let plus_x = x + 6.0 * layout.s;
+                let plus = [plus_x, plus_y, plus_size, plus_size];
                 self.hover_hit(layout, &close_rects, plus);
             }
             WindowEvent::MouseInput {
