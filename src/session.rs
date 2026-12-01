@@ -1,7 +1,7 @@
 //! PTY-backed terminal session: shell process + libghostty-vt screen state.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use winit::event_loop::EventLoopProxy;
@@ -50,6 +50,24 @@ impl Session {
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         if let Ok(home) = std::env::var("HOME") {
             cmd.cwd(home);
+        }
+
+        // zsh gets OSC 133 prompt markers via a ZDOTDIR shim. The shim restores
+        // the user's ZDOTDIR before sourcing their dotfiles, so nothing in the
+        // user's configuration is modified.
+        if Path::new(&shell)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.starts_with("zsh"))
+            .unwrap_or(false)
+        {
+            if let Some(dir) = zsh_integration_dir() {
+                if let Some(old) = std::env::var_os("ZDOTDIR") {
+                    cmd.env("LUMEN_ORIG_ZDOTDIR", old);
+                }
+                cmd.env("LUMEN_INTEGRATION_DIR", &dir);
+                cmd.env("ZDOTDIR", &dir);
+            }
         }
 
         let child = pair
@@ -139,6 +157,29 @@ impl Session {
     pub fn bracketed_paste(&self) -> bool {
         self.terminal.bracketed_paste()
     }
+}
+
+fn zsh_integration_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("LUMEN_SHELL_DIR") {
+        let dir = PathBuf::from(dir).join("zsh");
+        if dir.join(".zshenv").is_file() {
+            return Some(dir);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(macos) = exe.parent() {
+            if let Some(contents) = macos.parent() {
+                let dir = contents.join("Resources/shell/zsh");
+                if dir.join(".zshenv").is_file() {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shell/zsh");
+    dir.join(".zshenv").is_file().then_some(dir)
 }
 
 impl Drop for Session {

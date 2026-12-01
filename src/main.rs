@@ -45,8 +45,6 @@ struct Tab {
 struct Selection {
     start: (u16, u16),
     end: (u16, u16),
-    dragging: bool,
-    moved: bool,
 }
 
 struct Lumen {
@@ -71,6 +69,7 @@ struct Lumen {
     tab_hover: usize,
     close_hover: usize,
     selection: Option<Selection>,
+    press_cell: Option<(u16, u16)>,
     sel_tab: usize,
 }
 
@@ -98,6 +97,7 @@ impl Lumen {
             tab_hover: usize::MAX,
             close_hover: usize::MAX,
             selection: None,
+            press_cell: None,
             sel_tab: 0,
         }
     }
@@ -186,6 +186,7 @@ impl Lumen {
         let idx = self.active.min(self.tabs.len() - 1);
         self.tabs.remove(idx);
         self.selection = None;
+        self.press_cell = None;
         if self.tabs.is_empty() {
             el.exit();
         } else {
@@ -201,6 +202,7 @@ impl Lumen {
         if idx < self.tabs.len() && idx != self.active {
             self.active = idx;
             self.selection = None;
+            self.press_cell = None;
             self.sync_title();
             if let Some(w) = &self.window {
                 w.request_redraw();
@@ -759,6 +761,56 @@ impl Lumen {
         Some((row as u16, col as u16))
     }
 
+    /// Move the shell's line-editor cursor to the clicked cell. This mirrors
+    /// Ghostty's "cursor-click-to-move": only active at a semantic prompt
+    /// (OSC 133), never while a full-screen program or mouse-tracking app owns
+    /// the screen, and it moves with arrow keys so the shell decides the edit.
+    fn try_click_move(&mut self, cell: (u16, u16)) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let (left, count) = {
+            let snap = tab.session.terminal.snapshot();
+            if !snap.cursor_at_prompt || snap.mouse_tracking {
+                return;
+            }
+            let Some((ccol, crow)) = snap.cursor else {
+                return;
+            };
+            if cell.0 != crow || cell.1 == ccol {
+                return;
+            }
+            let left = cell.1 < ccol;
+            let (a, b) = if left { (cell.1, ccol) } else { (ccol, cell.1) };
+            let mut count = 0u32;
+            let base = crow as usize * snap.cols as usize;
+            for c in a..b {
+                if !snap.cells[base + c as usize].text.is_empty() {
+                    count += 1;
+                }
+            }
+            (left, count)
+        };
+        if count == 0 {
+            return;
+        }
+        let app_cursor = tab.session.app_cursor();
+        let seq: &[u8] = match (left, app_cursor) {
+            (true, true) => b"\x1bOD",
+            (true, false) => b"\x1b[D",
+            (false, true) => b"\x1bOC",
+            (false, false) => b"\x1b[C",
+        };
+        let mut bytes = Vec::with_capacity(count as usize * seq.len());
+        for _ in 0..count {
+            bytes.extend_from_slice(seq);
+        }
+        tab.session.write(&bytes);
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
     fn copy_selection(&mut self) {
         let Some(sel) = self.selection else {
             return;
@@ -862,13 +914,15 @@ impl Lumen {
             return;
         }
         if let Some(cell) = self.cell_at(&layout, mx, my) {
-            self.selection = Some(Selection {
-                start: cell,
-                end: cell,
-                dragging: true,
-                moved: false,
-            });
+            // Arm a potential drag; the selection is only materialised once the
+            // mouse actually moves to a different cell. A simple click must not
+            // flash the selection highlight.
+            self.selection = None;
+            self.press_cell = Some(cell);
             self.sel_tab = self.active;
+        } else {
+            self.selection = None;
+            self.press_cell = None;
         }
         if let Some(w) = &self.window {
             w.focus_window();
@@ -999,6 +1053,7 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 self.selection = None;
+                self.press_cell = None;
                 if let Some(r) = &mut self.renderer {
                     r.resize(size.width.max(1), size.height.max(1));
                 }
@@ -1020,6 +1075,7 @@ impl ApplicationHandler<Msg> for Lumen {
             }
             WindowEvent::Focused(f) => {
                 self.focused = f;
+                self.press_cell = None;
                 self.cursor_on = true;
                 self.blink_at = Instant::now() + Duration::from_millis(530);
                 if let Some(w) = &self.window {
@@ -1029,17 +1085,28 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = position;
                 let layout = self.layout();
-                if self.selection.map(|s| s.dragging).unwrap_or(false) {
+                if let Some(start) = self.press_cell {
                     if let Some(cell) = self.cell_at(&layout, position.x as f32, position.y as f32)
                     {
-                        if let Some(sel) = &mut self.selection {
-                            if sel.end != cell {
-                                sel.end = cell;
-                                sel.moved = true;
+                        let mut changed = false;
+                        match &mut self.selection {
+                            Some(sel) => {
+                                if sel.end != cell {
+                                    sel.end = cell;
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                if cell != start {
+                                    self.selection = Some(Selection { start, end: cell });
+                                    changed = true;
+                                }
                             }
                         }
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
+                        if changed {
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
                         }
                     }
                 }
@@ -1075,15 +1142,11 @@ impl ApplicationHandler<Msg> for Lumen {
                 button: MouseButton::Left,
                 ..
             } => {
-                let mut clear = false;
-                if let Some(sel) = &mut self.selection {
-                    sel.dragging = false;
-                    if !sel.moved {
-                        clear = true;
+                let pressed = self.press_cell.take();
+                if self.selection.is_none() {
+                    if let Some(cell) = pressed {
+                        self.try_click_move(cell);
                     }
-                }
-                if clear {
-                    self.selection = None;
                 }
                 if let Some(w) = &self.window {
                     w.request_redraw();

@@ -81,6 +81,8 @@ pub struct Snapshot {
     pub cells: Vec<CellView>,
     pub cursor: Option<(u16, u16)>,
     pub cursor_style: CursorStyle,
+    pub cursor_at_prompt: bool,
+    pub mouse_tracking: bool,
     pub scroll: ScrollInfo,
 }
 
@@ -295,6 +297,24 @@ impl Terminal {
             } else {
                 None
             };
+            let mut at_prompt = false;
+            if ffi::ghostty_terminal_get(
+                self.term,
+                ffi::DATA_CURSOR_AT_PROMPT,
+                &mut at_prompt as *mut bool as *mut c_void,
+            ) == ffi::SUCCESS
+            {
+                self.snap.cursor_at_prompt = at_prompt;
+            }
+            let mut mouse_tracking = false;
+            if ffi::ghostty_terminal_get(
+                self.term,
+                ffi::DATA_MOUSE_TRACKING,
+                &mut mouse_tracking as *mut bool as *mut c_void,
+            ) == ffi::SUCCESS
+            {
+                self.snap.mouse_tracking = mouse_tracking;
+            }
             self.snap.cursor_style = match cursor.visual_style {
                 ffi::CURSOR_BAR => CursorStyle::Bar,
                 ffi::CURSOR_UNDERLINE => CursorStyle::Underline,
@@ -464,9 +484,11 @@ mod ffi {
     pub const OUT_OF_SPACE: c_int = -3;
 
     pub const DATA_TITLE: c_int = 12;
+    pub const DATA_MOUSE_TRACKING: c_int = 11;
     pub const DATA_SCROLLBAR: c_int = 9;
     pub const DATA_VIEWPORT_ACTIVE: c_int = 32;
     pub const DATA_MODE: c_int = 37;
+    pub const DATA_CURSOR_AT_PROMPT: c_int = 39;
 
     pub const OPT_SCROLLBACK_MAX_LINES: c_int = 29;
 

@@ -13,6 +13,7 @@
 - **字体**：`swash` 光栅化 JetBrains Maple Mono（自动查找系统中文字体回退），动态 R8 字形图集。
 - **滚动历史**：libghostty-vt 的 viewport API，鼠标滚轮/触控板滚动，输入时自动回到最新。
 - **选择与剪贴板**：鼠标拖选、`Cmd+C` 复制、`Cmd+V` 粘贴（支持 bracketed paste）。
+- **点击定位**：在当前 shell 输入行单击，即可把 shell 光标移动到点击位置（Ghostty 同款 cursor-click-to-move 思路，需要 zsh，集成自动启用）。
 - **CJK / 宽字符**：中文与宽字符可正常显示（字体需覆盖相应字形）。
 - **HiDPI**：按窗口 `scale_factor` 重新计算字号、图集和网格。
 
@@ -68,6 +69,25 @@ open dist/Lumen.app
 ```bash
 cargo run
 ```
+
+## 鼠标点击定位光标
+
+在 shell 提示符的输入行上单击，光标会移动到点击的字符位置，可以直接在命令中间插入内容：
+
+![点击定位演示](docs/click-to-move.png)
+
+1. 输入 `echo abcdef`（先不要回车）；
+2. 点击 `d` 的位置；
+3. 输入 `X`，命令行变成 `echo abcXdef`；
+4. 回车执行。
+
+实现方式与 Ghostty 的 `cursor-click-to-move` 一致：
+
+- zsh 通过内置的 OSC 133 语义提示符集成报告“提示符 / 输入区 / 命令输出”边界；
+- 只有确认光标正停在 shell 输入区（`cursor_at_prompt`）时才响应点击，避免把方向键发给 `cat`、`vim` 等前台程序；
+- 根据点击单元格与当前光标的字符数，向 PTY 发送左/右方向键，由 shell 自己的行编辑器完成移动；
+- 拖拽仍然是文本选择，不会触发移动；
+- `zsh` 集成通过 `ZDOTDIR` 垫片自动注入，不修改用户的任何 dotfile；bash/fish 暂不支持该功能。
 
 ## 快捷键
 
@@ -126,6 +146,8 @@ scripts/bundle.sh           生成 dist/Lumen.app
 - IME 只处理提交文本，不绘制预编辑串。
 - 使用系统原生标题栏，因此标题栏高度与参考图中的“加高自定义标题栏”略有差异。
 - 选择暂不支持双击选词/三击选行。
+- 点击定位目前只处理光标所在的单条可视输入行；跨软换行的多行命令暂不支持整段定位。
+- 点击定位依赖 zsh 的 OSC 133 集成；bash/fish 或其他 shell 下该功能自动禁用。
 
 ## 参考与致谢
 
