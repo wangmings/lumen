@@ -100,6 +100,8 @@ cargo run
 | `Cmd+Shift+Tab` | 上一个标签页 |
 | `Cmd+C` | 复制选区（无选区时不做任何事） |
 | `Cmd+V` | 粘贴（自动识别 bracketed paste） |
+| `Cmd+=` / `Cmd++` | 放大终端字体 |
+| `Cmd+-` | 缩小终端字体 |
 | `Cmd+Q` | 退出 |
 | `Cmd+Alt+↑ / ↓` | 后处理亮度 ±0.02 |
 | `Cmd+Alt+← / →` | 后处理饱和度 ±0.05 |

@@ -68,6 +68,7 @@ struct Lumen {
     active: usize,
     next_id: u64,
     scale: f32,
+    font_pt: f32,
     grid: (u16, u16),
     mods: ModifiersState,
     focused: bool,
@@ -99,6 +100,7 @@ impl Lumen {
             active: 0,
             next_id: 1,
             scale: 1.0,
+            font_pt: 19.0,
             grid: (24, 80),
             mods: ModifiersState::empty(),
             focused: true,
@@ -247,6 +249,25 @@ impl Lumen {
         }
     }
 
+    fn zoom_font(&mut self, delta: f32) {
+        let size = (self.font_pt + delta).clamp(9.0, 48.0);
+        if (size - self.font_pt).abs() < f32::EPSILON {
+            return;
+        }
+        self.font_pt = size;
+        self.font.base_pt = size;
+        self.font.set_scale(self.scale);
+        self.selection = None;
+        self.press_cell = None;
+        self.hud = Some((
+            format!("font {:.0} pt", size),
+            Instant::now() + Duration::from_millis(1200),
+        ));
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
     fn show_hud(&mut self) {
         let p = &self.post;
         self.hud = Some((
@@ -313,6 +334,21 @@ impl Lumen {
                         self.show_hud();
                         return;
                     }
+                }
+            }
+
+            // Font zoom: Cmd+= / Cmd+- (Shift for "+" works too).
+            if let PhysicalKey::Code(code) = event.physical_key {
+                match code {
+                    KeyCode::Equal | KeyCode::NumpadAdd => {
+                        self.zoom_font(1.0);
+                        return;
+                    }
+                    KeyCode::Minus | KeyCode::NumpadSubtract => {
+                        self.zoom_font(-1.0);
+                        return;
+                    }
+                    _ => {}
                 }
             }
 

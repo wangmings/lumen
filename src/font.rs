@@ -63,6 +63,8 @@ pub struct FontSet {
     pub cell_h: f32,
     pub baseline: f32,
     pub scale: f32,
+    /// Base terminal font size in logical points.
+    pub base_pt: f32,
 }
 
 impl FontSet {
@@ -79,6 +81,7 @@ impl FontSet {
             cell_h: 0.0,
             baseline: 0.0,
             scale,
+            base_pt: 19.0,
         };
         set.set_scale(scale);
         set
@@ -86,7 +89,7 @@ impl FontSet {
 
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
-        self.px = (19.0 * scale).round().clamp(10.0, 160.0);
+        self.px = (self.base_pt * scale).round().clamp(8.0, 160.0);
         let m = self.style_metrics(0, self.px);
         self.cell_w = m.advance.round().max(1.0);
         let line = (self.px * 1.44).round();
