@@ -150,6 +150,10 @@ impl Session {
         self.terminal.scroll_bottom();
     }
 
+    pub fn scroll_to(&mut self, row: u64) {
+        self.terminal.scroll_to(row);
+    }
+
     pub fn app_cursor(&self) -> bool {
         self.terminal.app_cursor()
     }

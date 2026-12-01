@@ -196,6 +196,17 @@ impl Terminal {
         self.dirty = true;
     }
 
+    pub fn scroll_to(&mut self, row: u64) {
+        unsafe {
+            let behavior = ffi::ScrollViewport {
+                tag: ffi::SCROLL_ROW,
+                value: ffi::ScrollValue { row: row as usize },
+            };
+            ffi::ghostty_terminal_scroll_viewport(self.term, behavior);
+        }
+        self.dirty = true;
+    }
+
     pub fn scroll_bottom(&mut self) {
         unsafe {
             let behavior = ffi::ScrollViewport {
@@ -503,6 +514,7 @@ mod ffi {
 
     pub const SCROLL_BOTTOM: c_int = 1;
     pub const SCROLL_DELTA: c_int = 2;
+    pub const SCROLL_ROW: c_int = 3;
 
     pub const MODE_CURSOR_KEYS: u16 = 1;
     pub const MODE_BRACKETED_PASTE: u16 = 2004;

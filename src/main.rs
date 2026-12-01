@@ -47,6 +47,21 @@ struct Selection {
     end: (u16, u16),
 }
 
+#[derive(Clone, Copy)]
+struct ScrollbarGeom {
+    track_y: f32,
+    track_h: f32,
+    thumb_y: f32,
+    thumb_h: f32,
+    total: f32,
+    visible: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    grab: f32,
+}
+
 struct Lumen {
     proxy: EventLoopProxy<Msg>,
     window: Option<Arc<Window>>,
@@ -71,6 +86,9 @@ struct Lumen {
     selection: Option<Selection>,
     press_cell: Option<(u16, u16)>,
     sel_tab: usize,
+    scrollbar: Option<ScrollbarGeom>,
+    scrollbar_hover: bool,
+    scroll_drag: Option<ScrollDrag>,
 }
 
 impl Lumen {
@@ -99,6 +117,9 @@ impl Lumen {
             selection: None,
             press_cell: None,
             sel_tab: 0,
+            scrollbar: None,
+            scrollbar_hover: false,
+            scroll_drag: None,
         }
     }
 
@@ -562,6 +583,7 @@ impl Lumen {
 
         // ---- terminal grid --------------------------------------------
         let mut cursor_cell: Option<(u16, u16, CursorStyle)> = None;
+        let mut sb_geom: Option<ScrollbarGeom> = None;
         let sel_range = self
             .selection
             .filter(|_| self.sel_tab == self.active)
@@ -669,6 +691,51 @@ impl Lumen {
             if let Some((cx, cy)) = snap.cursor {
                 cursor_cell = Some((cx, cy, snap.cursor_style));
             }
+
+            // Scrollbar: only when the grid holds more rows than the viewport.
+            let total = snap.scroll.total as f32;
+            let visible = snap.scroll.len as f32;
+            if total > visible && visible > 0.0 {
+                let track_y = layout.content_top + layout.pad_t;
+                let track_h = layout.rows as f32 * layout.cell_h;
+                let thumb_h = (track_h * visible / total).clamp(18.0 * s, track_h);
+                let max_offset = (total - visible).max(1.0);
+                let frac = (snap.scroll.offset as f32 / max_offset).clamp(0.0, 1.0);
+                let thumb_y = track_y + (track_h - thumb_h) * frac;
+
+                // Keep the right edge fixed and grow leftwards on hover/drag.
+                let interactive = self.scrollbar_hover || self.scroll_drag.is_some();
+                let bar_w = if interactive { 12.0 * s } else { 7.0 * s };
+                let bar_x = layout.w - 3.0 * s - bar_w;
+                let thumb_color = if interactive {
+                    self.theme.scrollbar_thumb_hover
+                } else {
+                    self.theme.scrollbar_thumb
+                };
+                rects.push(round(
+                    [bar_x, track_y, bar_w, track_h],
+                    self.theme.scrollbar_track,
+                    bar_w * 0.5,
+                ));
+                rects.push(round(
+                    [bar_x, thumb_y, bar_w, thumb_h],
+                    thumb_color,
+                    bar_w * 0.5,
+                ));
+                sb_geom = Some(ScrollbarGeom {
+                    track_y,
+                    track_h,
+                    thumb_y,
+                    thumb_h,
+                    total,
+                    visible,
+                });
+            }
+        }
+        self.scrollbar = sb_geom;
+        if self.scrollbar.is_none() {
+            self.scrollbar_hover = false;
+            self.scroll_drag = None;
         }
         if let (true, Some((col, row, style))) = (self.cursor_on && self.focused, cursor_cell) {
             let x = layout.pad_l + col as f32 * layout.cell_w;
@@ -773,6 +840,63 @@ impl Lumen {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
+        }
+    }
+
+    fn scrollbar_contains(&self, layout: &Layout, x: f32, y: f32) -> bool {
+        self.scrollbar
+            .map(|g| {
+                x >= layout.w - 16.0 * layout.s
+                    && x <= layout.w
+                    && y >= g.track_y
+                    && y <= g.track_y + g.track_h
+            })
+            .unwrap_or(false)
+    }
+
+    fn try_begin_scrollbar_drag(&mut self, layout: &Layout, x: f32, y: f32) -> bool {
+        if !self.scrollbar_contains(layout, x, y) {
+            return false;
+        }
+        let Some(g) = self.scrollbar else {
+            return false;
+        };
+        let on_thumb = y >= g.thumb_y && y <= g.thumb_y + g.thumb_h;
+        let grab = if on_thumb {
+            y - g.thumb_y
+        } else {
+            g.thumb_h * 0.5
+        };
+        self.selection = None;
+        self.press_cell = None;
+        self.scrollbar_hover = true;
+        self.scroll_drag = Some(ScrollDrag { grab });
+        if !on_thumb {
+            self.apply_scrollbar_y(y, grab);
+        }
+        if let Some(w) = &self.window {
+            w.focus_window();
+            w.request_redraw();
+        }
+        true
+    }
+
+    fn apply_scrollbar_y(&mut self, y: f32, grab: f32) {
+        let Some(g) = self.scrollbar else {
+            return;
+        };
+        let max_offset = (g.total - g.visible).max(0.0);
+        if max_offset <= 0.0 {
+            return;
+        }
+        let travel = (g.track_h - g.thumb_h).max(1.0);
+        let top = (y - g.track_y - grab).clamp(0.0, travel);
+        let row = (top / travel * max_offset).round() as u64;
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.session.scroll_to(row);
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 
@@ -898,6 +1022,10 @@ impl Lumen {
         let layout = self.layout();
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
+
+        if self.try_begin_scrollbar_drag(&layout, mx, my) {
+            return;
+        }
 
         if my < layout.title_h {
             #[cfg(target_os = "macos")]
@@ -1090,6 +1218,8 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::Resized(size) => {
                 self.selection = None;
                 self.press_cell = None;
+                self.scroll_drag = None;
+                self.scrollbar_hover = false;
                 if let Some(r) = &mut self.renderer {
                     r.resize(size.width.max(1), size.height.max(1));
                 }
@@ -1112,6 +1242,8 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::Focused(f) => {
                 self.focused = f;
                 self.press_cell = None;
+                self.scroll_drag = None;
+                self.scrollbar_hover = false;
                 self.cursor_on = true;
                 self.blink_at = Instant::now() + Duration::from_millis(530);
                 if let Some(w) = &self.window {
@@ -1121,6 +1253,19 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = position;
                 let layout = self.layout();
+                if let Some(drag) = self.scroll_drag {
+                    self.scrollbar_hover = true;
+                    self.apply_scrollbar_y(position.y as f32, drag.grab);
+                    return;
+                }
+                let sb_hover =
+                    self.scrollbar_contains(&layout, position.x as f32, position.y as f32);
+                if sb_hover != self.scrollbar_hover {
+                    self.scrollbar_hover = sb_hover;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
                 if let Some(start) = self.press_cell {
                     if let Some(cell) = self.cell_at(&layout, position.x as f32, position.y as f32)
                     {
@@ -1175,6 +1320,12 @@ impl ApplicationHandler<Msg> for Lumen {
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.scroll_drag.take().is_some() {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
                 let pressed = self.press_cell.take();
                 if self.selection.is_none() {
                     if let Some(cell) = pressed {

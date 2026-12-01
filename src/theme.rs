@@ -29,6 +29,9 @@ pub struct Theme {
     pub hud_bg: Rgba,
     pub hud_text: Rgba,
     pub selection: Rgba,
+    pub scrollbar_track: Rgba,
+    pub scrollbar_thumb: Rgba,
+    pub scrollbar_thumb_hover: Rgba,
     pub palette: [Rgba; 16],
 }
 
@@ -50,6 +53,9 @@ impl Default for Theme {
             hud_bg: srgb(0x1d1d22, 0.92),
             hud_text: srgb(0x9a9aa4, 1.0),
             selection: srgb(0x2b3a55, 0.88),
+            scrollbar_track: srgb(0xffffff, 0.035),
+            scrollbar_thumb: srgb(0xffffff, 0.22),
+            scrollbar_thumb_hover: srgb(0xffffff, 0.38),
             palette: [
                 srgb(0x1b1b1f, 1.0), // black
                 srgb(0xff6188, 1.0), // red
