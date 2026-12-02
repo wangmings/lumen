@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -89,6 +89,8 @@ struct Lumen {
     pty_redraw_deadline: Option<Instant>,
     pty_redraw_cap: Option<Instant>,
     click_move_until: Option<Instant>,
+    preedit: String,
+    ime_area: Option<(u16, u16, u16, u16)>,
 }
 
 impl Lumen {
@@ -124,6 +126,8 @@ impl Lumen {
             pty_redraw_deadline: None,
             pty_redraw_cap: None,
             click_move_until: None,
+            preedit: String::new(),
+            ime_area: None,
         }
     }
 
@@ -831,6 +835,64 @@ impl Lumen {
             }
         }
 
+        // Keep the IME candidate window anchored to the terminal cursor and
+        // draw the composition text inline while it is being composed.
+        if let Some((col, row, _)) = cursor_cell {
+            let area = (
+                col,
+                row,
+                layout.cell_w.round() as u16,
+                layout.cell_h.round() as u16,
+            );
+            if self.ime_area != Some(area) {
+                self.ime_area = Some(area);
+                if let Some(w) = &self.window {
+                    let x = layout.pad_l + col as f32 * layout.cell_w;
+                    let y = layout.content_top + layout.pad_t + row as f32 * layout.cell_h;
+                    w.set_ime_cursor_area(
+                        PhysicalPosition::new(x.round() as f64, y.round() as f64),
+                        PhysicalSize::new(layout.cell_w.max(1.0), layout.cell_h.max(1.0)),
+                    );
+                }
+            }
+            if !self.preedit.is_empty() {
+                let start_x = layout.pad_l + col as f32 * layout.cell_w;
+                let y = layout.content_top + layout.pad_t + row as f32 * layout.cell_h;
+                let baseline = y + baseline_offset;
+                let mut x = start_x;
+                for ch in self.preedit.chars() {
+                    if ch != ' ' {
+                        if let Some(g) = self.font.glyph(0, ch, self.font.px) {
+                            if g.w > 0.0 {
+                                texts.push(TextInstance {
+                                    rect: [
+                                        (x + g.left).round(),
+                                        (baseline - g.top).round(),
+                                        g.w,
+                                        g.h,
+                                    ],
+                                    uv: g.uv,
+                                    color: self.theme.fg,
+                                });
+                            }
+                        }
+                    }
+                    x += layout.cell_w * if is_wide_char(ch) { 2.0 } else { 1.0 };
+                }
+                if x > start_x {
+                    rects.push(solid(
+                        [
+                            start_x,
+                            (y + layout.cell_h - 2.0 * s).round(),
+                            x - start_x,
+                            (1.5 * s).max(1.0),
+                        ],
+                        self.theme.fg,
+                    ));
+                }
+            }
+        }
+
         // ---- HUD ------------------------------------------------------
         if let Some((t, until)) = &self.hud {
             if *until > Instant::now() {
@@ -1290,6 +1352,9 @@ impl ApplicationHandler<Msg> for Lumen {
             }
         };
         window.set_theme(Some(winit::window::Theme::Dark));
+        // Required for CJK/IME input: without this winit never receives
+        // preedit or commit events from the system input method.
+        window.set_ime_allowed(true);
         self.scale = window.scale_factor() as f32;
         self.font.set_scale(self.scale);
         self.renderer = Some(Renderer::new(window.clone()));
@@ -1432,16 +1497,34 @@ impl ApplicationHandler<Msg> for Lumen {
                     self.handle_key(event_loop, &event);
                 }
             }
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                if !text.is_empty() {
-                    self.wake_cursor();
-                    self.selection = None;
-                    self.reset_scroll();
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        tab.session.write(text.as_bytes());
+            WindowEvent::Ime(ime) => match ime {
+                Ime::Commit(text) => {
+                    if !text.is_empty() {
+                        self.preedit.clear();
+                        self.wake_cursor();
+                        self.selection = None;
+                        self.reset_scroll();
+                        if let Some(tab) = self.tabs.get_mut(self.active) {
+                            tab.session.write(text.as_bytes());
+                        }
                     }
                 }
-            }
+                Ime::Preedit(text, _) => {
+                    if self.preedit != text {
+                        self.preedit = text;
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                }
+                Ime::Disabled if !self.preedit.is_empty() => {
+                    self.preedit.clear();
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                _ => {}
+            },
             WindowEvent::RedrawRequested => {
                 self.draw();
             }
@@ -1524,6 +1607,22 @@ impl ApplicationHandler<Msg> for Lumen {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
+}
+
+/// Characters that occupy two terminal cells, used while advancing the IME
+/// composition preview (the grid itself positions cells directly).
+fn is_wide_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD)
 }
 
 /// Count the typed cells along the shell input line from `from` to `to` in

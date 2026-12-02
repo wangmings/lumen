@@ -17,3 +17,9 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Local winit 0.30.13 with the upstream IME commit fix backported: accept an
+# insertText commit after the input method has already cleared its marked text
+# (affects doubao, Rime and other macOS IMEs).
+[patch.crates-io]
+winit = { path = "vendor/winit" }
