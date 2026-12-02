@@ -48,6 +48,16 @@ impl Session {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "lumen");
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        // GUI apps launched by LaunchServices often have no locale variables,
+        // unlike apps launched from a shell. Give zsh a UTF-8 character locale
+        // in that case so ZLE computes prompt and wrapped-suggestion widths
+        // correctly. Preserve any locale explicitly supplied by the user.
+        if std::env::var_os("LANG").is_none()
+            && std::env::var_os("LC_ALL").is_none()
+            && std::env::var_os("LC_CTYPE").is_none()
+        {
+            cmd.env("LC_CTYPE", "UTF-8");
+        }
         if let Ok(home) = std::env::var("HOME") {
             cmd.cwd(home);
         }
