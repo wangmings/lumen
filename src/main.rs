@@ -87,6 +87,8 @@ struct Lumen {
     scrollbar_hover: bool,
     scroll_drag: Option<ScrollDrag>,
     pty_redraw_deadline: Option<Instant>,
+    pty_redraw_cap: Option<Instant>,
+    click_move_until: Option<Instant>,
 }
 
 impl Lumen {
@@ -120,6 +122,8 @@ impl Lumen {
             scrollbar_hover: false,
             scroll_drag: None,
             pty_redraw_deadline: None,
+            pty_redraw_cap: None,
+            click_move_until: None,
         }
     }
 
@@ -1040,6 +1044,12 @@ impl Lumen {
         for _ in 0..count {
             bytes.extend_from_slice(seq);
         }
+        // The shell redraws once per arrow key. Hold frames until its output
+        // settles so the cursor jumps straight to the target instead of
+        // stepping across every intermediate cell.
+        self.click_move_until = Some(Instant::now() + Duration::from_millis(400));
+        self.pty_redraw_deadline = None;
+        self.pty_redraw_cap = None;
         tab.session.write(&bytes);
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -1446,10 +1456,19 @@ impl ApplicationHandler<Msg> for Lumen {
                     tab.session.process(&bytes);
                 }
                 // Shell line editors may redraw a wrapped command using
-                // several short PTY writes. Coalesce those writes so the
+                // several short PTY writes. Debounce on the last write so the
                 // intermediate cursor positions are not shown as flicker.
-                if self.pty_redraw_deadline.is_none() {
-                    self.pty_redraw_deadline = Some(Instant::now() + Duration::from_millis(8));
+                // Click-to-move redraws once per arrow key, so it waits for a
+                // longer quiet period (capped so output is never stalled).
+                let now = Instant::now();
+                let quiet = if self.click_move_until.is_some_and(|t| t > now) {
+                    Duration::from_millis(60)
+                } else {
+                    Duration::from_millis(8)
+                };
+                self.pty_redraw_deadline = Some(now + quiet);
+                if self.pty_redraw_cap.is_none() {
+                    self.pty_redraw_cap = Some(now + Duration::from_millis(250));
                 }
             }
             Msg::Exited(id) => {
@@ -1477,13 +1496,17 @@ impl ApplicationHandler<Msg> for Lumen {
         let now = Instant::now();
         let mut next = now + Duration::from_millis(530);
         if let Some(deadline) = self.pty_redraw_deadline {
-            if now >= deadline {
+            let due = self
+                .pty_redraw_cap
+                .map_or(deadline, |cap| deadline.min(cap));
+            if now >= due {
                 self.pty_redraw_deadline = None;
+                self.pty_redraw_cap = None;
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
             } else {
-                next = next.min(deadline);
+                next = next.min(due);
             }
         }
         if now >= self.blink_at {
