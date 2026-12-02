@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use std::mem::{size_of, MaybeUninit};
 use std::os::raw::c_int;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const FLAG_BOLD: u16 = 1 << 0;
 pub const FLAG_ITALIC: u16 = 1 << 1;
@@ -86,12 +87,73 @@ pub struct Snapshot {
     pub scroll: ScrollInfo,
 }
 
+/// Where the current shell input line starts on screen, reported by the
+/// semantic-prompt integration. Stored in atomics because the VT library
+/// invokes the callback through a raw userdata pointer.
+#[derive(Default)]
+struct PromptState {
+    valid: AtomicBool,
+    pos: AtomicU32,
+}
+
+impl PromptState {
+    fn set(&self, col: u16, row: u16) {
+        self.pos
+            .store(((row as u32) << 16) | col as u32, Ordering::Relaxed);
+        self.valid.store(true, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.valid.store(false, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Option<(u16, u16)> {
+        if !self.valid.load(Ordering::Relaxed) {
+            return None;
+        }
+        let v = self.pos.load(Ordering::Relaxed);
+        Some(((v & 0xffff) as u16, (v >> 16) as u16))
+    }
+}
+
+extern "C" fn on_semantic_prompt(
+    term: *mut c_void,
+    userdata: *mut c_void,
+    event: *const ffi::SemanticPrompt,
+) {
+    if term.is_null() || userdata.is_null() || event.is_null() {
+        return;
+    }
+    let state = unsafe { &*(userdata as *const PromptState) };
+    let kind = unsafe { (*event).kind };
+    if kind != ffi::SEMANTIC_INPUT_START {
+        state.clear();
+        return;
+    }
+    let mut x: u16 = 0;
+    let mut y: u16 = 0;
+    unsafe {
+        let ok_x =
+            ffi::ghostty_terminal_get(term, ffi::DATA_CURSOR_X, &mut x as *mut u16 as *mut c_void)
+                == ffi::SUCCESS;
+        let ok_y =
+            ffi::ghostty_terminal_get(term, ffi::DATA_CURSOR_Y, &mut y as *mut u16 as *mut c_void)
+                == ffi::SUCCESS;
+        if ok_x && ok_y {
+            state.set(x, y);
+        } else {
+            state.clear();
+        }
+    }
+}
+
 pub struct Terminal {
     term: *mut c_void,
     render: *mut c_void,
     row_iter: *mut c_void,
     cells_iter: *mut c_void,
     snap: Snapshot,
+    prompt: Box<PromptState>,
     dirty: bool,
     rows: u16,
     cols: u16,
@@ -139,11 +201,21 @@ impl Terminal {
             );
             ffi::ghostty_terminal_resize(term, cols, rows, cell_w.max(1), cell_h.max(1));
 
+            let prompt = Box::new(PromptState::default());
+            let userdata = &*prompt as *const PromptState as *mut c_void;
+            ffi::ghostty_terminal_set(term, ffi::OPT_USERDATA, userdata);
+            // The C API takes the callback pointer itself (see the
+            // `(const void*)on_bell` example in terminal.h), not the address
+            // of a function-pointer variable.
+            let callback = on_semantic_prompt as ffi::SemanticPromptFn as *const c_void;
+            ffi::ghostty_terminal_set(term, ffi::OPT_SEMANTIC_PROMPT, callback);
+
             let mut s = Self {
                 term,
                 render,
                 row_iter,
                 cells_iter,
+                prompt,
                 snap: Snapshot {
                     cols,
                     rows,
@@ -271,6 +343,11 @@ impl Terminal {
             self.dirty = false;
         }
         &self.snap
+    }
+
+    /// Screen position (column, row) where the current shell input starts.
+    pub fn input_start(&self) -> Option<(u16, u16)> {
+        self.prompt.get()
     }
 
     fn refresh(&mut self) {
@@ -494,6 +571,8 @@ mod ffi {
     pub const SUCCESS: c_int = 0;
     pub const OUT_OF_SPACE: c_int = -3;
 
+    pub const DATA_CURSOR_X: c_int = 3;
+    pub const DATA_CURSOR_Y: c_int = 4;
     pub const DATA_TITLE: c_int = 12;
     pub const DATA_MOUSE_TRACKING: c_int = 11;
     pub const DATA_SCROLLBAR: c_int = 9;
@@ -501,7 +580,27 @@ mod ffi {
     pub const DATA_MODE: c_int = 37;
     pub const DATA_CURSOR_AT_PROMPT: c_int = 39;
 
+    pub const OPT_USERDATA: c_int = 1;
     pub const OPT_SCROLLBACK_MAX_LINES: c_int = 29;
+    pub const OPT_SEMANTIC_PROMPT: c_int = 43;
+
+    pub const SEMANTIC_INPUT_START: c_int = 2;
+
+    /// `GhosttyTerminalSemanticPrompt` (48 bytes on 64-bit).
+    #[repr(C)]
+    pub struct SemanticPrompt {
+        pub kind: c_int,
+        pub prompt_kind: c_int,
+        pub has_exit_code: bool,
+        pub exit_code: i32,
+        pub command: GhosttyString,
+        pub error: GhosttyString,
+    }
+
+    pub type SemanticPromptFn = extern "C" fn(*mut c_void, *mut c_void, *const SemanticPrompt);
+
+    // The C header freezes this layout at 48 bytes on 64-bit targets.
+    const _: () = assert!(size_of::<SemanticPrompt>() == 48);
 
     pub const RS_COLS: c_int = 1;
     pub const RS_ROWS: c_int = 2;

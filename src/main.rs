@@ -21,7 +21,7 @@ use winit::window::{Window, WindowId};
 use font::FontSet;
 use render::{PostParams, RectInstance, Renderer, TextInstance};
 use session::Session;
-use terminal::{CellColor, CursorStyle};
+use terminal::{CellColor, CursorStyle, Snapshot};
 use theme::{srgb, Theme};
 
 const TITLE_H: f32 = 0.0;
@@ -985,27 +985,46 @@ impl Lumen {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        let input_start = tab.session.terminal.input_start();
         let (left, count) = {
             let snap = tab.session.terminal.snapshot();
-            if !snap.cursor_at_prompt || snap.mouse_tracking {
+            if !snap.cursor_at_prompt || snap.mouse_tracking || !snap.scroll.active {
                 return;
             }
             let Some((ccol, crow)) = snap.cursor else {
                 return;
             };
-            if cell.0 != crow || cell.1 == ccol {
+            let cursor = (crow, ccol);
+
+            // The input line may soft-wrap across several screen rows using
+            // the cell (row, col) where the shell reported input start.
+            let target = match input_start {
+                // A start row below the cursor means the recorded origin is
+                // stale (resize/scroll), so only same-row moves are safe.
+                Some((scol, srow)) if srow <= crow => {
+                    if cell.0 < srow || (cell.0 == srow && cell.1 < scol) {
+                        (srow, scol)
+                    } else {
+                        cell
+                    }
+                }
+                // Without a usable semantic prompt origin only same-row moves
+                // are safe.
+                _ => {
+                    if cell.0 != crow {
+                        return;
+                    }
+                    cell
+                }
+            };
+            if target == cursor {
                 return;
             }
-            let left = cell.1 < ccol;
-            let (a, b) = if left { (cell.1, ccol) } else { (ccol, cell.1) };
-            let mut count = 0u32;
-            let base = crow as usize * snap.cols as usize;
-            for c in a..b {
-                if !snap.cells[base + c as usize].text.is_empty() {
-                    count += 1;
-                }
+            if target < cursor {
+                (true, count_input_cells(snap, target, cursor, false))
+            } else {
+                (false, count_input_cells(snap, cursor, target, true))
             }
-            (left, count)
         };
         if count == 0 {
             return;
@@ -1482,6 +1501,50 @@ impl ApplicationHandler<Msg> for Lumen {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
+}
+
+/// Count the typed cells along the shell input line from `from` to `to` in
+/// row-major order. `from` is included when `inclusive_end` is false and
+/// excluded otherwise; the reverse applies to `to`. Empty cells (padding,
+/// wide-character tails) do not move the shell cursor.
+fn count_input_cells(
+    snap: &Snapshot,
+    from: (u16, u16),
+    to: (u16, u16),
+    inclusive_end: bool,
+) -> u32 {
+    if to < from {
+        return 0;
+    }
+    let cols = snap.cols as usize;
+    let last_col = snap.cols.saturating_sub(1) as i32;
+    let mut count = 0u32;
+    let mut row = from.0;
+    loop {
+        let c0 = if row == from.0 { from.1 as i32 } else { 0 };
+        let c1 = if row == to.0 {
+            if inclusive_end {
+                to.1 as i32
+            } else {
+                to.1 as i32 - 1
+            }
+        } else {
+            last_col
+        };
+        let mut col = c0.max(0);
+        while col <= c1.min(last_col) {
+            let idx = row as usize * cols + col as usize;
+            if idx < snap.cells.len() && !snap.cells[idx].text.is_empty() {
+                count += 1;
+            }
+            col += 1;
+        }
+        if row == to.0 {
+            break;
+        }
+        row += 1;
+    }
+    count
 }
 
 fn main() {
