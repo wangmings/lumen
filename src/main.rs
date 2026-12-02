@@ -218,6 +218,17 @@ impl Lumen {
         }
     }
 
+    /// Exit after handing the input context back to the system. winit
+    /// 0.30.13 can abort if `insertText` arrives while the window is being
+    /// torn down with an active composition (upstream #4626).
+    fn request_exit(&mut self, el: &ActiveEventLoop) {
+        if let Some(w) = &self.window {
+            w.set_ime_allowed(false);
+        }
+        self.preedit.clear();
+        el.exit();
+    }
+
     fn close_active(&mut self, el: &ActiveEventLoop) {
         if self.tabs.is_empty() {
             return;
@@ -227,7 +238,7 @@ impl Lumen {
         self.selection = None;
         self.press_cell = None;
         if self.tabs.is_empty() {
-            el.exit();
+            self.request_exit(el);
         } else {
             self.active = idx.min(self.tabs.len() - 1);
             self.sync_title();
@@ -438,7 +449,7 @@ impl Lumen {
                     return;
                 }
                 Some("q") | Some("Q") => {
-                    el.exit();
+                    self.request_exit(el);
                     return;
                 }
                 Some("c") | Some("C") => {
@@ -1486,7 +1497,7 @@ impl ApplicationHandler<Msg> for Lumen {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.request_exit(event_loop),
             WindowEvent::Resized(size) => {
                 self.selection = None;
                 self.press_cell = None;
@@ -1684,7 +1695,7 @@ impl ApplicationHandler<Msg> for Lumen {
                         self.active -= 1;
                     }
                     if self.tabs.is_empty() {
-                        event_loop.exit();
+                        self.request_exit(event_loop);
                     }
                     if let Some(w) = &self.window {
                         w.request_redraw();
