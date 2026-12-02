@@ -92,7 +92,7 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(window: Arc<Window>) -> Self {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::default();
         let surface = instance
             .create_surface(window.clone())
             .expect("create wgpu surface");
@@ -100,18 +100,17 @@ impl Renderer {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .expect("no suitable GPU adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("lumen-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("lumen-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .expect("create wgpu device");
 
         let caps = surface.get_capabilities(&adapter);
@@ -131,6 +130,7 @@ impl Renderer {
             format,
             width,
             height,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -181,8 +181,8 @@ impl Renderer {
 
         let rect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rect-layout"),
-            bind_group_layouts: &[&screen_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&screen_layout)],
+            immediate_size: 0,
         });
 
         let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
@@ -194,7 +194,7 @@ impl Renderer {
                 module: &rect_shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<RectInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
@@ -203,7 +203,7 @@ impl Renderer {
                         2 => Float32x4,
                         3 => Float32x4
                     ],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &rect_shader,
@@ -218,7 +218,7 @@ impl Renderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -296,8 +296,8 @@ impl Renderer {
         // as the bind group, otherwise wgpu rejects it at draw time.
         let text_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("text-layout"),
-            bind_group_layouts: &[&text_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&text_bgl)],
+            immediate_size: 0,
         });
 
         let text_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -307,7 +307,7 @@ impl Renderer {
                 module: &text_shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<TextInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
@@ -315,7 +315,7 @@ impl Renderer {
                         1 => Float32x4,
                         2 => Float32x4
                     ],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &text_shader,
@@ -330,7 +330,7 @@ impl Renderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -367,8 +367,8 @@ impl Renderer {
         });
         let post_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post-layout"),
-            bind_group_layouts: &[&post_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&post_layout)],
+            immediate_size: 0,
         });
         let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("post-pipeline"),
@@ -392,7 +392,7 @@ impl Renderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -578,13 +578,14 @@ impl Renderer {
             )
         };
 
-        let frame = match self.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Timeout) => return,
-            Err(_) => {
+        let (frame, suboptimal) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => (f, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => (f, true),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
                 return;
             }
+            _ => return,
         };
         let frame_view = frame
             .texture
@@ -600,6 +601,7 @@ impl Renderer {
                 label: Some("scene-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: scene_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -614,6 +616,7 @@ impl Renderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             if let Some(buf) = &rect_buf {
                 pass.set_pipeline(&self.rect_pipeline);
@@ -634,6 +637,7 @@ impl Renderer {
                 label: Some("post-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &frame_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -643,6 +647,7 @@ impl Renderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.post_pipeline);
             pass.set_bind_group(0, post_bg, &[]);
@@ -650,6 +655,11 @@ impl Renderer {
         }
 
         self.queue.submit(Some(enc.finish()));
-        frame.present();
+        self.queue.present(frame);
+        if suboptimal {
+            // The acquired texture no longer matched the surface; rebuild the
+            // swapchain so the next frame is optimal again.
+            self.surface.configure(&self.device, &self.config);
+        }
     }
 }

@@ -4,13 +4,19 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-wgpu = "24"
 winit = "0.30"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
 portable-pty = "0.9"
 swash = "0.2"
 arboard = "3"
+
+# Only build the backend needed on macOS; other platforms keep all defaults.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+wgpu = "30"
 
 [profile.dev]
 opt-level = 1
@@ -23,3 +29,10 @@ opt-level = 3
 # (affects doubao, Rime and other macOS IMEs).
 [patch.crates-io]
 winit = { path = "vendor/winit" }
+
+[profile.release]
+strip = true
+lto = "fat"
+opt-level = "z"
+codegen-units = 1
+panic = "abort"
