@@ -86,6 +86,7 @@ struct Lumen {
     scrollbar: Option<ScrollbarGeom>,
     scrollbar_hover: bool,
     scroll_drag: Option<ScrollDrag>,
+    pty_redraw_deadline: Option<Instant>,
 }
 
 impl Lumen {
@@ -118,6 +119,7 @@ impl Lumen {
             scrollbar: None,
             scrollbar_hover: false,
             scroll_drag: None,
+            pty_redraw_deadline: None,
         }
     }
 
@@ -279,7 +281,19 @@ impl Lumen {
         ));
     }
 
+    fn wake_cursor(&mut self) {
+        let was_off = !self.cursor_on;
+        self.cursor_on = true;
+        self.blink_at = Instant::now() + Duration::from_millis(530);
+        if was_off {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
     fn handle_key(&mut self, el: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        self.wake_cursor();
         let mods = self.mods;
         let named = match &event.logical_key {
             Key::Named(n) => Some(*n),
@@ -1391,6 +1405,7 @@ impl ApplicationHandler<Msg> for Lumen {
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 if !text.is_empty() {
+                    self.wake_cursor();
                     self.selection = None;
                     self.reset_scroll();
                     if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -1410,6 +1425,12 @@ impl ApplicationHandler<Msg> for Lumen {
             Msg::Data(id, bytes) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tab.session.process(&bytes);
+                }
+                // Shell line editors may redraw a wrapped command using
+                // several short PTY writes. Coalesce those writes so the
+                // intermediate cursor positions are not shown as flicker.
+                if self.pty_redraw_deadline.is_none() {
+                    self.pty_redraw_deadline = Some(Instant::now() + Duration::from_millis(8));
                 }
             }
             Msg::Exited(id) => {
@@ -1431,14 +1452,21 @@ impl ApplicationHandler<Msg> for Lumen {
                 }
             }
         }
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let mut next = now + Duration::from_millis(530);
+        if let Some(deadline) = self.pty_redraw_deadline {
+            if now >= deadline {
+                self.pty_redraw_deadline = None;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            } else {
+                next = next.min(deadline);
+            }
+        }
         if now >= self.blink_at {
             self.cursor_on = !self.cursor_on;
             self.blink_at = now + Duration::from_millis(530);
