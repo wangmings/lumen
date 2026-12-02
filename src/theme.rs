@@ -79,6 +79,48 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Light background variant used by the `Cmd+Shift+L` toggle.
+    pub fn light() -> Self {
+        Self {
+            window_bg: srgb(0xfaf9f6, 1.0),
+            tabbar: srgb(0xecebe7, 1.0),
+            tabbar_line: srgb(0xdedcd7, 1.0),
+            tab_divider: srgb(0xc9c7c2, 1.0),
+            tab_active: srgb(0xffffff, 1.0),
+            tab_hover: srgb(0xf3f2ee, 1.0),
+            tab_text: srgb(0x6b3fa0, 1.0),
+            plus_bg: srgb(0xe6e5e1, 1.0),
+            plus_border: srgb(0xd3d1cc, 1.0),
+            plus_text: srgb(0x6b6b6b, 1.0),
+            fg: srgb(0x2c2c31, 1.0),
+            cursor: srgb(0x3a3a42, 0.85),
+            hud_bg: srgb(0xfffff6, 0.95),
+            hud_text: srgb(0x55555f, 1.0),
+            selection: srgb(0xbcd2f2, 0.9),
+            scrollbar_track: srgb(0x000000, 0.05),
+            scrollbar_thumb: srgb(0x000000, 0.25),
+            scrollbar_thumb_hover: srgb(0x000000, 0.4),
+            palette: [
+                srgb(0x24242a, 1.0), // black
+                srgb(0xc02942, 1.0), // red
+                srgb(0x2e7d32, 1.0), // green
+                srgb(0x9a6b00, 1.0), // yellow
+                srgb(0x1f5fbf, 1.0), // blue
+                srgb(0x8e44ad, 1.0), // magenta
+                srgb(0x0f7b8a, 1.0), // cyan
+                srgb(0x55555f, 1.0), // white
+                srgb(0x6b6b75, 1.0), // bright black
+                srgb(0xe04a60, 1.0), // bright red
+                srgb(0x3f9f4a, 1.0), // bright green
+                srgb(0xb38600, 1.0), // bright yellow
+                srgb(0x3a7fe0, 1.0), // bright blue
+                srgb(0xa86fd6, 1.0), // bright magenta
+                srgb(0x2a9fae, 1.0), // bright cyan
+                srgb(0x1f1f24, 1.0), // bright white (dark text on light bg)
+            ],
+        }
+    }
+
     /// Resolve a `vt100` colour against the 16-colour palette.
     pub fn indexed(&self, idx: u8) -> Rgba {
         if (idx as usize) < self.palette.len() {

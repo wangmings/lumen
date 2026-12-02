@@ -64,6 +64,7 @@ struct Lumen {
     renderer: Option<Renderer>,
     font: FontSet,
     theme: Theme,
+    light_theme: bool,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -101,6 +102,7 @@ impl Lumen {
             renderer: None,
             font: FontSet::new(2.0),
             theme: Theme::default(),
+            light_theme: false,
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
@@ -278,6 +280,32 @@ impl Lumen {
         }
     }
 
+    fn toggle_theme(&mut self) {
+        self.light_theme = !self.light_theme;
+        let (theme, window_theme, label) = if self.light_theme {
+            (
+                Theme::light(),
+                winit::window::Theme::Light,
+                "light background",
+            )
+        } else {
+            (
+                Theme::default(),
+                winit::window::Theme::Dark,
+                "dark background",
+            )
+        };
+        self.theme = theme;
+        self.hud = Some((
+            label.to_string(),
+            Instant::now() + Duration::from_millis(1200),
+        ));
+        if let Some(w) = &self.window {
+            w.set_theme(Some(window_theme));
+            w.request_redraw();
+        }
+    }
+
     fn show_hud(&mut self) {
         let p = &self.post;
         self.hud = Some((
@@ -399,6 +427,10 @@ impl Lumen {
             match event.logical_key.to_text() {
                 Some("t") | Some("T") => {
                     self.new_tab(el);
+                    return;
+                }
+                Some("l") | Some("L") => {
+                    self.toggle_theme();
                     return;
                 }
                 Some("w") | Some("W") => {
@@ -696,7 +728,19 @@ impl Lumen {
                     let x = layout.pad_l + col as f32 * layout.cell_w;
                     let y = layout.content_top + layout.pad_t + row as f32 * layout.cell_h;
                     if has_bg {
-                        rects.push(solid([x, y, layout.cell_w, layout.cell_h], bg));
+                        // Colour runs set by programs (diff, vim, ls) are
+                        // adjacent cells; use hard edges and cover the full
+                        // width of wide glyphs so they don't show seams.
+                        let wide = cell.text.chars().next().is_some_and(is_wide_char);
+                        rects.push(exact(
+                            [
+                                x,
+                                y,
+                                layout.cell_w * if wide { 2.0 } else { 1.0 },
+                                layout.cell_h,
+                            ],
+                            bg,
+                        ));
                     }
                     if let Some((a, b)) = sel_range {
                         if let Some((run_start, run_end)) = selection_run(row, a, b, cols) {
