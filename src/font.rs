@@ -5,8 +5,10 @@
 //! 4096x4096 R8 atlas that the renderer uploads incrementally.
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::Path;
 
+use memmap2::{Mmap, MmapOptions};
 use swash::scale::{Render, ScaleContext, Source};
 use swash::FontRef;
 
@@ -51,8 +53,27 @@ struct StyleMetrics {
     advance: f32,
 }
 
+/// Backing storage for a font: memory-mapped when possible so its pages stay
+/// file-backed and reclaimable instead of being copied into the heap (CJK
+/// fonts can be 18+ MB per weight).
+enum FontData {
+    Mapped(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl Deref for FontData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            FontData::Mapped(m) => m,
+            FontData::Owned(v) => v,
+        }
+    }
+}
+
 pub struct FontSet {
-    bytes: [Vec<u8>; 4],
+    bytes: [FontData; 4],
     ctx: ScaleContext,
     glyphs: HashMap<(u8, u16, u16), Glyph>,
     metrics: HashMap<(u8, u16), StyleMetrics>,
@@ -267,7 +288,7 @@ impl Atlas {
     }
 }
 
-fn load_fonts() -> [Vec<u8>; 4] {
+fn load_fonts() -> [FontData; 4] {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
@@ -320,7 +341,22 @@ fn load_fonts() -> [Vec<u8>; 4] {
         if !Path::new(&regular).exists() {
             continue;
         }
-        let load = |p: &str| std::fs::read(p).unwrap_or_else(|_| std::fs::read(&regular).unwrap());
+        let load = |p: &str| -> FontData {
+            let path = if Path::new(p).exists() {
+                p
+            } else {
+                regular.as_str()
+            };
+            let Ok(file) = std::fs::File::open(path) else {
+                return FontData::Owned(std::fs::read(&regular).unwrap());
+            };
+            // SAFETY: font files are read-only data for the lifetime of the
+            // process; we never mutate them through this mapping.
+            match unsafe { MmapOptions::new().map(&file) } {
+                Ok(map) => FontData::Mapped(map),
+                Err(_) => FontData::Owned(std::fs::read(path).unwrap()),
+            }
+        };
         return [
             load(&regular),
             load(&bold),
