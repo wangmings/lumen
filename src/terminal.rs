@@ -81,6 +81,8 @@ pub struct Snapshot {
     pub rows: u16,
     pub cells: Vec<CellView>,
     pub cursor: Option<(u16, u16)>,
+    /// True when the cursor sits on the trailing cell of a wide glyph.
+    pub cursor_wide_tail: bool,
     pub cursor_style: CursorStyle,
     pub cursor_at_prompt: bool,
     pub mouse_tracking: bool,
@@ -385,6 +387,7 @@ impl Terminal {
             } else {
                 None
             };
+            self.snap.cursor_wide_tail = cursor.wide_tail;
             let mut at_prompt = false;
             if ffi::ghostty_terminal_get(
                 self.term,

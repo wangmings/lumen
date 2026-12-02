@@ -648,7 +648,7 @@ impl Lumen {
         );
 
         // ---- terminal grid --------------------------------------------
-        let mut cursor_cell: Option<(u16, u16, CursorStyle)> = None;
+        let mut cursor_cell: Option<(u16, u16, CursorStyle, bool)> = None;
         let mut sb_geom: Option<ScrollbarGeom> = None;
         let sel_range = self
             .selection
@@ -668,7 +668,14 @@ impl Lumen {
                 for col in 0..cols {
                     let cell = &snap.cells[(row * snap.cols + col) as usize];
                     let has_bg = cell.bg != CellColor::Default || cell.inverse();
-                    if cell.text.is_empty() && !has_bg && !cell.underline() && !cell.strike() {
+                    let selected_here =
+                        sel_range.is_some_and(|(a, b)| cell_in_selection(row, col, a, b));
+                    if cell.text.is_empty()
+                        && !has_bg
+                        && !cell.underline()
+                        && !cell.strike()
+                        && !selected_here
+                    {
                         continue;
                     }
                     let mut fg = resolve_color(&self.theme, cell.fg, self.theme.fg);
@@ -680,13 +687,31 @@ impl Lumen {
                     }
                     let x = layout.pad_l + col as f32 * layout.cell_w;
                     let y = layout.content_top + layout.pad_t + row as f32 * layout.cell_h;
+                    let first_char = cell.text.chars().next();
+                    let wide = first_char.is_some_and(is_wide_char);
+                    // The trailing cell of a wide glyph carries no text; the
+                    // base cell's two-cell-wide highlight covers it.
+                    let wide_tail = cell.text.is_empty()
+                        && col > 0
+                        && snap.cells[(row * snap.cols + col - 1) as usize]
+                            .text
+                            .chars()
+                            .next()
+                            .is_some_and(is_wide_char);
                     if has_bg {
                         rects.push(solid([x, y, layout.cell_w, layout.cell_h], bg));
                     }
                     if let Some((a, b)) = sel_range {
-                        if cell_in_selection(row, col, a, b) {
+                        let covers_tail =
+                            wide && col + 1 < cols && cell_in_selection(row, col + 1, a, b);
+                        if !wide_tail && (selected_here || covers_tail) {
                             rects.push(solid(
-                                [x, y, layout.cell_w, layout.cell_h],
+                                [
+                                    x,
+                                    y,
+                                    layout.cell_w * if wide { 2.0 } else { 1.0 },
+                                    layout.cell_h,
+                                ],
                                 self.theme.selection,
                             ));
                         }
@@ -755,7 +780,18 @@ impl Lumen {
                 }
             }
             if let Some((cx, cy)) = snap.cursor {
-                cursor_cell = Some((cx, cy, snap.cursor_style));
+                // A wide (CJK/emoji) glyph occupies two cells; the block
+                // cursor must cover both. If the cursor is on the trailing
+                // cell, start it one cell earlier.
+                let tail = snap.cursor_wide_tail;
+                let col = if tail { cx.saturating_sub(1) } else { cx };
+                let wide = tail
+                    || snap
+                        .cells
+                        .get(cy as usize * snap.cols as usize + col as usize)
+                        .and_then(|c| c.text.chars().next())
+                        .is_some_and(is_wide_char);
+                cursor_cell = Some((col, cy, snap.cursor_style, wide));
             }
 
             // Scrollbar: only when the grid holds more rows than the viewport.
@@ -803,9 +839,11 @@ impl Lumen {
             self.scrollbar_hover = false;
             self.scroll_drag = None;
         }
-        if let (true, Some((col, row, style))) = (self.cursor_on && self.focused, cursor_cell) {
+        if let (true, Some((col, row, style, wide))) = (self.cursor_on && self.focused, cursor_cell)
+        {
             let x = layout.pad_l + col as f32 * layout.cell_w;
             let y = layout.content_top + layout.pad_t + row as f32 * layout.cell_h;
+            let cover_w = layout.cell_w * if wide { 2.0 } else { 1.0 };
             let color = self.theme.cursor;
             match style {
                 CursorStyle::Bar => rects.push(round(
@@ -814,30 +852,25 @@ impl Lumen {
                     1.0 * s,
                 )),
                 CursorStyle::Underline => rects.push(round(
-                    [
-                        x,
-                        y + layout.cell_h - 2.0 * s,
-                        layout.cell_w,
-                        (2.0 * s).max(1.0),
-                    ],
+                    [x, y + layout.cell_h - 2.0 * s, cover_w, (2.0 * s).max(1.0)],
                     color,
                     1.0 * s,
                 )),
                 CursorStyle::Hollow => rects.push(RectInstance {
-                    rect: [x, y, layout.cell_w, layout.cell_h],
+                    rect: [x, y, cover_w, layout.cell_h],
                     color: [0.0, 0.0, 0.0, 0.0],
                     params: [1.5 * s, (1.5 * s).max(1.0), 0.0, 0.0],
                     border_color: color,
                 }),
                 CursorStyle::Block => {
-                    rects.push(round([x, y, layout.cell_w, layout.cell_h], color, 1.5 * s))
+                    rects.push(round([x, y, cover_w, layout.cell_h], color, 1.5 * s))
                 }
             }
         }
 
         // Keep the IME candidate window anchored to the terminal cursor and
         // draw the composition text inline while it is being composed.
-        if let Some((col, row, _)) = cursor_cell {
+        if let Some((col, row, _, _)) = cursor_cell {
             let area = (
                 col,
                 row,
