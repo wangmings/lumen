@@ -52,7 +52,10 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
     let radius = clamp(v.params.x, 0.0, min(v.size.x, v.size.y) * 0.5);
     let q = abs(v.local - half_size) - (half_size - vec2<f32>(radius, radius));
     let d = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
-    let outer = 1.0 - smoothstep(-0.6, 0.6, d);
+    // params.z = 1 disables edge antialiasing. Used for adjacent fills such
+    // as text selection, where feathered edges would leave visible seams.
+    let soft = 1.0 - smoothstep(-0.6, 0.6, d);
+    let outer = select(soft, step(d, 0.0), v.params.z > 0.5);
 
     var rgb = v.color.rgb;
     var alpha = v.color.a;

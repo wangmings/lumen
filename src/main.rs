@@ -513,6 +513,14 @@ impl Lumen {
             params: [radius, 0.0, 0.0, 0.0],
             border_color: [0.0; 4],
         };
+        // Axis-aligned fill with hard edges; used when many rects tile a
+        // region (selection) so antialiased edges don't leave seams.
+        let exact = |r: [f32; 4], c: [f32; 4]| RectInstance {
+            rect: r,
+            color: c,
+            params: [0.0, 0.0, 1.0, 0.0],
+            border_color: [0.0; 4],
+        };
 
         // ---- chrome ----------------------------------------------------
         rects.push(solid([0.0, 0.0, layout.w, layout.tab_h], self.theme.tabbar));
@@ -687,33 +695,26 @@ impl Lumen {
                     }
                     let x = layout.pad_l + col as f32 * layout.cell_w;
                     let y = layout.content_top + layout.pad_t + row as f32 * layout.cell_h;
-                    let first_char = cell.text.chars().next();
-                    let wide = first_char.is_some_and(is_wide_char);
-                    // The trailing cell of a wide glyph carries no text; the
-                    // base cell's two-cell-wide highlight covers it.
-                    let wide_tail = cell.text.is_empty()
-                        && col > 0
-                        && snap.cells[(row * snap.cols + col - 1) as usize]
-                            .text
-                            .chars()
-                            .next()
-                            .is_some_and(is_wide_char);
                     if has_bg {
                         rects.push(solid([x, y, layout.cell_w, layout.cell_h], bg));
                     }
                     if let Some((a, b)) = sel_range {
-                        let covers_tail =
-                            wide && col + 1 < cols && cell_in_selection(row, col + 1, a, b);
-                        if !wide_tail && (selected_here || covers_tail) {
-                            rects.push(solid(
-                                [
-                                    x,
-                                    y,
-                                    layout.cell_w * if wide { 2.0 } else { 1.0 },
-                                    layout.cell_h,
-                                ],
-                                self.theme.selection,
-                            ));
+                        if let Some((run_start, run_end)) = selection_run(row, a, b, cols) {
+                            // Draw one merged rect per row at the run start
+                            // instead of one rect per cell; per-cell alpha
+                            // blending left a grid of seams.
+                            if col == run_start {
+                                let (mut s_col, mut e_col) = (run_start, run_end);
+                                if s_col > 0 && cell_is_wide_tail(snap, row, s_col) {
+                                    s_col -= 1;
+                                }
+                                if cell_is_wide(snap, row, e_col) && e_col + 1 < cols {
+                                    e_col += 1;
+                                }
+                                let rx = layout.pad_l + s_col as f32 * layout.cell_w;
+                                let rw = (e_col - s_col + 1) as f32 * layout.cell_w;
+                                rects.push(exact([rx, y, rw, layout.cell_h], self.theme.selection));
+                            }
                         }
                     }
                     if cell.faint() {
@@ -1309,6 +1310,47 @@ struct Layout {
     cell_h: f32,
     cols: u16,
     rows: u16,
+}
+
+/// Horizontal span of selected cells in `row`, or None when the row is not
+/// selected at all.
+fn selection_run(
+    row: u16,
+    (sr, sc): (u16, u16),
+    (er, ec): (u16, u16),
+    cols: u16,
+) -> Option<(u16, u16)> {
+    if cols == 0 || row < sr || row > er {
+        return None;
+    }
+    let last = cols - 1;
+    let (a, b) = if sr == er {
+        (sc, ec)
+    } else if row == sr {
+        (sc, last)
+    } else if row == er {
+        (0, ec)
+    } else {
+        (0, last)
+    };
+    let a = a.min(last);
+    let b = b.min(last);
+    (a <= b).then_some((a, b))
+}
+
+fn cell_is_wide(snap: &Snapshot, row: u16, col: u16) -> bool {
+    snap.cells
+        .get(row as usize * snap.cols as usize + col as usize)
+        .and_then(|c| c.text.chars().next())
+        .is_some_and(is_wide_char)
+}
+
+fn cell_is_wide_tail(snap: &Snapshot, row: u16, col: u16) -> bool {
+    snap.cells
+        .get(row as usize * snap.cols as usize + col as usize)
+        .is_some_and(|c| c.text.is_empty())
+        && col > 0
+        && cell_is_wide(snap, row, col - 1)
 }
 
 fn cell_in_selection(row: u16, col: u16, (sr, sc): (u16, u16), (er, ec): (u16, u16)) -> bool {
