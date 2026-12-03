@@ -15,6 +15,11 @@ use swash::FontRef;
 pub const ATLAS_SIZE: u32 = 4096;
 pub const COPY_ALIGN: u32 = 256;
 
+/// Glyph font slots stored in `FontSet::bytes`.
+const ICON_SLOT: usize = 4;
+const UI_SLOT: usize = 5;
+const UI_CJK_SLOT: usize = 6;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Glyph {
     /// Normalised atlas rect (u0, v0, u1, v1).
@@ -59,6 +64,7 @@ struct StyleMetrics {
 enum FontData {
     Mapped(Mmap),
     Owned(Vec<u8>),
+    Static(&'static [u8]),
 }
 
 impl Deref for FontData {
@@ -68,12 +74,14 @@ impl Deref for FontData {
         match self {
             FontData::Mapped(m) => m,
             FontData::Owned(v) => v,
+            FontData::Static(b) => b,
         }
     }
 }
 
 pub struct FontSet {
-    bytes: [FontData; 4],
+    bytes: Vec<FontData>,
+    faces: Vec<usize>,
     ctx: ScaleContext,
     glyphs: HashMap<(u8, u16, u16), Glyph>,
     metrics: HashMap<(u8, u16), StyleMetrics>,
@@ -90,9 +98,10 @@ pub struct FontSet {
 
 impl FontSet {
     pub fn new(scale: f32) -> Self {
-        let bytes = load_fonts();
+        let (bytes, faces) = load_fonts();
         let mut set = Self {
             bytes,
+            faces,
             ctx: ScaleContext::new(),
             glyphs: HashMap::new(),
             metrics: HashMap::new(),
@@ -124,7 +133,11 @@ impl FontSet {
         if let Some(m) = self.metrics.get(&(style, px_u)) {
             return *m;
         }
-        let font = match FontRef::from_index(&self.bytes[style as usize], 0) {
+        let font = match self
+            .bytes
+            .get(style as usize)
+            .and_then(|b| FontRef::from_index(b, 0))
+        {
             Some(f) => f,
             None => {
                 return StyleMetrics {
@@ -149,10 +162,6 @@ impl FontSet {
         m
     }
 
-    pub fn advance_at(&mut self, px: f32) -> f32 {
-        self.style_metrics(0, px).advance
-    }
-
     pub fn ascent_at(&mut self, px: f32) -> f32 {
         self.style_metrics(0, px).ascent
     }
@@ -162,25 +171,34 @@ impl FontSet {
     }
 
     pub fn text_width(&mut self, text: &str, px: f32) -> f32 {
-        let adv = self.advance_at(px);
-        text.chars().count() as f32 * adv
+        text.chars().map(|ch| self.ui_advance(ch, px)).sum()
     }
 
     /// Rasterise (or fetch) a glyph at `px` physical pixels.
     pub fn glyph(&mut self, style: u8, ch: char, px: f32) -> Option<Glyph> {
+        let slot = style.min(self.bytes.len().saturating_sub(1) as u8) as usize;
+        self.glyph_slot(slot, ch, px)
+    }
+
+    fn glyph_slot(&mut self, slot: usize, ch: char, px: f32) -> Option<Glyph> {
         let px = px.round().clamp(4.0, 160.0);
-        let style = style.min(3);
-        let font = FontRef::from_index(&self.bytes[style as usize], 0)?;
+        let face = self.faces.get(slot).copied().unwrap_or(0);
+        let font = FontRef::from_index(self.bytes.get(slot)?, face)?;
         let gid = font.charmap().map(ch);
         if gid == 0 {
             return None;
         }
-        let key = (style, gid, px as u16);
+        let key = (slot as u8, gid, px as u16);
         if let Some(g) = self.glyphs.get(&key) {
             return Some(*g);
         }
 
-        let mut scaler = self.ctx.builder(font).size(px).hint(true).build();
+        let mut builder = self.ctx.builder(font).size(px).hint(true);
+        if slot == UI_SLOT {
+            // Match the weight of the PingFang Medium CJK companion.
+            builder = builder.variations(&[("wght", 520.0_f32)]);
+        }
+        let mut scaler = builder.build();
         let render = Render::new(&[Source::Outline]);
         let image = match render.render(&mut scaler, gid) {
             Some(i) => i,
@@ -206,6 +224,52 @@ impl FontSet {
         };
         self.glyphs.insert(key, g);
         Some(g)
+    }
+
+    /// Glyph from the system UI font, falling back to its CJK companion.
+    pub fn ui_glyph(&mut self, ch: char, px: f32) -> Option<Glyph> {
+        let px = px.round().clamp(4.0, 160.0);
+        self.glyph_slot(UI_SLOT, ch, px)
+            .or_else(|| self.glyph_slot(UI_CJK_SLOT, ch, px))
+            .or_else(|| self.glyph_slot(0, ch, px))
+    }
+
+    pub fn icon(&mut self, ch: char, px: f32) -> Option<Glyph> {
+        self.glyph_slot(ICON_SLOT, ch, px)
+    }
+
+    /// Advance width of one UI character (proportional system font).
+    pub fn ui_advance(&mut self, ch: char, px: f32) -> f32 {
+        let px = px.round().clamp(4.0, 160.0);
+        for slot in [UI_SLOT, UI_CJK_SLOT, 0] {
+            let Some(bytes) = self.bytes.get(slot) else {
+                continue;
+            };
+            let face = self.faces.get(slot).copied().unwrap_or(0);
+            let Some(font) = FontRef::from_index(bytes, face) else {
+                continue;
+            };
+            let gid = font.charmap().map(ch);
+            if gid != 0 {
+                let adv = font
+                    .glyph_metrics(&[])
+                    .scale(px)
+                    .advance_width(gid)
+                    .max(0.0);
+                if adv > 0.0 {
+                    return adv;
+                }
+            }
+        }
+        px * 0.5
+    }
+
+    pub fn ui_ascent_at(&mut self, px: f32) -> f32 {
+        self.style_metrics(UI_SLOT as u8, px).ascent
+    }
+
+    pub fn ui_descent_at(&mut self, px: f32) -> f32 {
+        self.style_metrics(UI_SLOT as u8, px).descent
     }
 
     pub fn take_uploads(&mut self) -> Vec<GlyphUpload> {
@@ -288,7 +352,87 @@ impl Atlas {
     }
 }
 
-fn load_fonts() -> [FontData; 4] {
+fn load_path(path: &str, fallback: &str) -> FontData {
+    let path = if Path::new(path).exists() {
+        path
+    } else {
+        fallback
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return FontData::Owned(std::fs::read(fallback).unwrap());
+    };
+    // SAFETY: font files are read-only data for the lifetime of the process;
+    // we never mutate them through this mapping.
+    match unsafe { MmapOptions::new().map(&file) } {
+        Ok(map) => FontData::Mapped(map),
+        Err(_) => FontData::Owned(std::fs::read(path).unwrap()),
+    }
+}
+
+fn ui_font_path() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        return Some("/System/Library/Fonts/SFNS.ttf".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return Some("C:/Windows/Fonts/segoeui.ttf".into());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for p in [
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ] {
+            if Path::new(p).exists() {
+                return Some(p.into());
+            }
+        }
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+fn ui_cjk_font() -> Option<(String, usize)> {
+    #[cfg(target_os = "macos")]
+    {
+        // PingFang lives under AssetsV2/<asset id>/<hash>.asset/AssetData/.
+        if let Ok(rd) = std::fs::read_dir("/System/Library/AssetsV2") {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with("com_apple_MobileAsset_Font") {
+                    continue;
+                }
+                let base = entry.path();
+                let direct = base.join("AssetData/PingFang.ttc");
+                if direct.is_file() {
+                    // Index 3 is PingFangSC-Regular in the system collection.
+                    return Some((direct.to_string_lossy().into_owned(), 7));
+                }
+                if let Ok(inner) = std::fs::read_dir(&base) {
+                    for sub in inner.flatten() {
+                        let p = sub.path().join("AssetData/PingFang.ttc");
+                        if p.is_file() {
+                            return Some((p.to_string_lossy().into_owned(), 7));
+                        }
+                    }
+                }
+            }
+        }
+        for p in [
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ] {
+            if Path::new(p).exists() {
+                return Some((p.into(), 0));
+            }
+        }
+    }
+    None
+}
+
+fn load_fonts() -> (Vec<FontData>, Vec<usize>) {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
@@ -357,12 +501,31 @@ fn load_fonts() -> [FontData; 4] {
                 Err(_) => FontData::Owned(std::fs::read(path).unwrap()),
             }
         };
-        return [
-            load(&regular),
-            load(&bold),
-            load(&italic),
-            load(&bold_italic),
-        ];
+        let ui_fallback = &regular;
+        let ui = ui_font_path()
+            .filter(|p| Path::new(p).exists())
+            .map(|p| load_path(&p, ui_fallback))
+            .unwrap_or_else(|| load_path(ui_fallback, ui_fallback));
+        let (ui_cjk_path, ui_cjk_face) = ui_cjk_font()
+            .map(|(p, i)| (Some(p), i))
+            .unwrap_or((None, 0));
+        let ui_cjk = ui_cjk_path
+            .clone()
+            .map(|p| load_path(&p, ui_fallback))
+            .unwrap_or_else(|| load_path(ui_fallback, ui_fallback));
+        return (
+            vec![
+                load(&regular),
+                load(&bold),
+                load(&italic),
+                load(&bold_italic),
+                // Lucide icon font (see assets/fonts/LUCIDE-LICENSE).
+                FontData::Static(include_bytes!("../assets/fonts/lucide.ttf")),
+                ui,
+                ui_cjk,
+            ],
+            vec![0, 0, 0, 0, 0, 0, ui_cjk_face],
+        );
     }
     panic!("no usable monospace font found");
 }

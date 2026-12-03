@@ -15,15 +15,9 @@ pub const fn srgb(hex: u32, a: f32) -> Rgba {
 
 pub struct Theme {
     pub window_bg: Rgba,
-    pub tabbar: Rgba,
     pub tabbar_line: Rgba,
-    pub tab_divider: Rgba,
-    pub tab_active: Rgba,
     pub tab_hover: Rgba,
     pub tab_text: Rgba,
-    pub plus_bg: Rgba,
-    pub plus_border: Rgba,
-    pub plus_text: Rgba,
     pub fg: Rgba,
     pub cursor: Rgba,
     pub hud_bg: Rgba,
@@ -32,6 +26,13 @@ pub struct Theme {
     pub scrollbar_track: Rgba,
     pub scrollbar_thumb: Rgba,
     pub scrollbar_thumb_hover: Rgba,
+    pub sidebar_bg: Rgba,
+    pub sidebar_text: Rgba,
+    pub sidebar_item_hover: Rgba,
+    pub sidebar_item_active: Rgba,
+    pub sidebar_item_active_text: Rgba,
+    pub panel_input_bg: Rgba,
+    pub folder_icon: Rgba,
     pub palette: [Rgba; 16],
 }
 
@@ -39,15 +40,9 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             window_bg: srgb(0x161618, 1.0),
-            tabbar: srgb(0x353535, 1.0),
             tabbar_line: srgb(0x1f2022, 1.0),
-            tab_divider: srgb(0x555555, 1.0),
-            tab_active: srgb(0x1c1c29, 1.0),
-            tab_hover: srgb(0x24243a, 1.0),
-            tab_text: srgb(0xc599f5, 1.0),
-            plus_bg: srgb(0x3a3c3c, 1.0),
-            plus_border: srgb(0x4a4c4c, 1.0),
-            plus_text: srgb(0xc9c9c9, 1.0),
+            tab_hover: srgb(0x26272c, 1.0),
+            tab_text: srgb(0xe6e6ea, 1.0),
             fg: srgb(0xd8d8d8, 1.0),
             cursor: srgb(0x989898, 0.92),
             hud_bg: srgb(0x1d1d22, 0.92),
@@ -56,6 +51,13 @@ impl Default for Theme {
             scrollbar_track: srgb(0xffffff, 0.035),
             scrollbar_thumb: srgb(0xffffff, 0.22),
             scrollbar_thumb_hover: srgb(0xffffff, 0.38),
+            sidebar_bg: srgb(0x1b1c1f, 1.0),
+            sidebar_text: srgb(0xd3d6dc, 1.0),
+            sidebar_item_hover: srgb(0x2a2c33, 1.0),
+            sidebar_item_active: srgb(0x5b67f2, 1.0),
+            sidebar_item_active_text: srgb(0xffffff, 1.0),
+            panel_input_bg: srgb(0x26272b, 1.0),
+            folder_icon: srgb(0x3aa0f5, 1.0),
             palette: [
                 srgb(0x1b1b1f, 1.0), // black
                 srgb(0xff6188, 1.0), // red
@@ -83,15 +85,9 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             window_bg: srgb(0xfaf9f6, 1.0),
-            tabbar: srgb(0xecebe7, 1.0),
             tabbar_line: srgb(0xdedcd7, 1.0),
-            tab_divider: srgb(0xc9c7c2, 1.0),
-            tab_active: srgb(0xffffff, 1.0),
             tab_hover: srgb(0xf3f2ee, 1.0),
-            tab_text: srgb(0x6b3fa0, 1.0),
-            plus_bg: srgb(0xe6e5e1, 1.0),
-            plus_border: srgb(0xd3d1cc, 1.0),
-            plus_text: srgb(0x6b6b6b, 1.0),
+            tab_text: srgb(0x2b2b31, 1.0),
             fg: srgb(0x2c2c31, 1.0),
             cursor: srgb(0x3a3a42, 0.85),
             hud_bg: srgb(0xfffff6, 0.95),
@@ -100,6 +96,13 @@ impl Theme {
             scrollbar_track: srgb(0x000000, 0.05),
             scrollbar_thumb: srgb(0x000000, 0.25),
             scrollbar_thumb_hover: srgb(0x000000, 0.4),
+            sidebar_bg: srgb(0xf1f0ec, 1.0),
+            sidebar_text: srgb(0x4a4a52, 1.0),
+            sidebar_item_hover: srgb(0xe6e4df, 1.0),
+            sidebar_item_active: srgb(0x5b67f2, 1.0),
+            sidebar_item_active_text: srgb(0xffffff, 1.0),
+            panel_input_bg: srgb(0xe8e6e1, 1.0),
+            folder_icon: srgb(0x2f7fdd, 1.0),
             palette: [
                 srgb(0x24242a, 1.0), // black
                 srgb(0xc02942, 1.0), // red

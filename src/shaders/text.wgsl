@@ -44,5 +44,8 @@ fn vs(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
 @fragment
 fn fs(v: VsOut) -> @location(0) vec4<f32> {
     let coverage = textureSample(atlas, atlas_sampler, v.uv).r;
-    return vec4<f32>(v.color.rgb, v.color.a * coverage);
+    // Slight stem darkening: macOS-style antialiasing keeps small text
+    // readable on dark backgrounds instead of looking thin and grey.
+    let shaped = pow(coverage, 0.85);
+    return vec4<f32>(v.color.rgb, v.color.a * shaped);
 }

@@ -31,9 +31,8 @@ opt-level = 3
 [patch.crates-io]
 winit = { path = "vendor/winit" }
 
+# Development phase: favour compile speed over binary size.
 [profile.release]
-strip = true
-lto = "fat"
-opt-level = "z"
-codegen-units = 1
-panic = "abort"
+opt-level = 3
+lto = "thin"
+codegen-units = 16

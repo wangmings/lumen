@@ -16,20 +16,64 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use font::FontSet;
 use render::{PostParams, RectInstance, Renderer, TextInstance};
 use session::Session;
 use terminal::{CellColor, CursorStyle, Snapshot};
-use theme::{srgb, Theme};
+use theme::Theme;
 
 const TITLE_H: f32 = 0.0;
-const TAB_H: f32 = 26.0;
+const BREADCRUMB_H: f32 = 26.0;
+const TAB_H: f32 = 30.0;
+const LEFT_W: f32 = 240.0;
+const RIGHT_W: f32 = 280.0;
+const TRAFFIC_W: f32 = 70.0;
+const ICON_BTN: f32 = 22.0;
+const ICON_GAP: f32 = 2.0;
 
 pub enum Msg {
     Data(u64, Vec<u8>),
     Exited(u64),
+}
+
+/// Lucide glyphs embedded from `assets/fonts/lucide.ttf`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Icon {
+    PanelLeft,
+    Terminal,
+    Bell,
+    ArrowLeft,
+    ArrowRight,
+    Columns2,
+    Rows2,
+    PanelRight,
+    Folder,
+    Search,
+    Shield,
+    Dock,
+    X,
+}
+
+impl Icon {
+    fn ch(self) -> char {
+        match self {
+            Icon::PanelLeft => '\u{e12a}',
+            Icon::Terminal => '\u{e20a}',
+            Icon::Bell => '\u{e059}',
+            Icon::ArrowLeft => '\u{e048}',
+            Icon::ArrowRight => '\u{e049}',
+            Icon::Columns2 => '\u{e098}',
+            Icon::Rows2 => '\u{e439}',
+            Icon::PanelRight => '\u{e431}',
+            Icon::Folder => '\u{e0d7}',
+            Icon::Search => '\u{e151}',
+            Icon::Shield => '\u{e158}',
+            Icon::Dock => '\u{e5d3}',
+            Icon::X => '\u{e1b2}',
+        }
+    }
 }
 
 struct Tab {
@@ -58,6 +102,19 @@ struct ScrollDrag {
     grab: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+struct SidebarDrag {
+    side: Side,
+    start_x: f32,
+    start_width: f32,
+}
+
 struct Lumen {
     proxy: EventLoopProxy<Msg>,
     window: Option<Arc<Window>>,
@@ -78,7 +135,6 @@ struct Lumen {
     post: PostParams,
     hud: Option<(String, Instant)>,
     mouse: PhysicalPosition<f64>,
-    plus_hover: bool,
     tab_hover: usize,
     close_hover: usize,
     selection: Option<Selection>,
@@ -87,6 +143,23 @@ struct Lumen {
     scrollbar: Option<ScrollbarGeom>,
     scrollbar_hover: bool,
     scroll_drag: Option<ScrollDrag>,
+    sidebar_hover: usize,
+    icon_hover: Option<Icon>,
+    sidebar_collapsed: bool,
+    right_collapsed: bool,
+    /// Whether the window currently occupies less than the full screen; used
+    /// to restore the traffic-light offset before macOS finishes its
+    /// fullscreen exit animation.
+    was_fullscreen: bool,
+    /// While set, keep the traffic-light offset even if `fullscreen()` still
+    /// reports true during the macOS exit animation.
+    traffic_exit_until: Option<Instant>,
+    last_window_size: (u32, u32),
+    left_width: Option<f32>,
+    right_width: Option<f32>,
+    sidebar_drag: Option<SidebarDrag>,
+    divider_hover: Option<Side>,
+    last_tab_click: Option<(Instant, (f32, f32))>,
     pty_redraw_deadline: Option<Instant>,
     pty_redraw_cap: Option<Instant>,
     click_move_until: Option<Instant>,
@@ -116,7 +189,6 @@ impl Lumen {
             post: PostParams::default(),
             hud: None,
             mouse: PhysicalPosition::new(0.0, 0.0),
-            plus_hover: false,
             tab_hover: usize::MAX,
             close_hover: usize::MAX,
             selection: None,
@@ -125,6 +197,18 @@ impl Lumen {
             scrollbar: None,
             scrollbar_hover: false,
             scroll_drag: None,
+            sidebar_hover: usize::MAX,
+            icon_hover: None,
+            sidebar_collapsed: false,
+            right_collapsed: false,
+            was_fullscreen: false,
+            traffic_exit_until: None,
+            last_window_size: (0, 0),
+            left_width: None,
+            right_width: None,
+            sidebar_drag: None,
+            divider_hover: None,
+            last_tab_click: None,
             pty_redraw_deadline: None,
             pty_redraw_cap: None,
             click_move_until: None,
@@ -144,15 +228,33 @@ impl Lumen {
             .unwrap_or((1920.0, 1200.0));
         let s = self.scale;
         let title_h = TITLE_H * s;
+        let breadcrumb_h = BREADCRUMB_H * s;
         let tab_h = TAB_H * s;
-        let content_top = title_h + tab_h;
+        let content_top = title_h + breadcrumb_h + tab_h;
+
+        // Three vertical panes: sidebar, terminal, panel.
+        let left_pt = self.left_width.unwrap_or(LEFT_W);
+        let right_pt = self.right_width.unwrap_or(RIGHT_W);
+        let left_w = if self.sidebar_collapsed {
+            0.0
+        } else {
+            (left_pt * s).min(w * 0.45)
+        };
+        let right_w = if self.right_collapsed {
+            0.0
+        } else {
+            (right_pt * s).min(w * 0.45)
+        };
+        let center_x = left_w;
+        let center_w = (w - left_w - right_w).max(200.0 * s);
+
         let pad = 6.0 * s;
-        let pad_l = 8.0 * s;
+        let pad_l = center_x + 8.0 * s;
         let pad_t = pad;
 
         // Fit an integer number of cells inside the fixed insets, then stretch
         // the cell pitch so the margins stay exact (left 8, other sides 6).
-        let avail_w = (w - pad_l - pad).max(1.0);
+        let avail_w = (center_w - 8.0 * s - pad).max(1.0);
         let cols = ((avail_w / self.font.cell_w).floor() as i64).max(10) as u16;
         let cell_w = avail_w / cols as f32;
 
@@ -160,12 +262,16 @@ impl Lumen {
         let rows = ((avail_h / self.font.cell_h).floor() as i64).max(4) as u16;
         let cell_h = avail_h / rows as f32;
         Layout {
-            w,
             h,
             s,
             title_h,
+            breadcrumb_h,
             tab_h,
             content_top,
+            left_w,
+            right_w,
+            center_x,
+            center_w,
             pad_l,
             pad_t,
             cell_w,
@@ -176,6 +282,10 @@ impl Lumen {
     }
 
     fn sync_grid(&mut self, el: &ActiveEventLoop) {
+        self.was_fullscreen = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.fullscreen().is_some());
         let layout = self.layout();
         if (layout.rows, layout.cols) != self.grid {
             self.grid = (layout.rows, layout.cols);
@@ -314,6 +424,100 @@ impl Lumen {
         if let Some(w) = &self.window {
             w.set_theme(Some(window_theme));
             w.request_redraw();
+        }
+    }
+
+    fn traffic_offset(&self, s: f32) -> f32 {
+        let fullscreen = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.fullscreen().is_some());
+        if self.traffic_exit_until.is_some_and(|t| t > Instant::now()) {
+            return TRAFFIC_W * s;
+        }
+        if fullscreen {
+            8.0 * s
+        } else {
+            TRAFFIC_W * s
+        }
+    }
+
+    fn header_left_icons(&self, layout: &Layout) -> Vec<(Icon, [f32; 4])> {
+        let s = layout.s;
+        let size = ICON_BTN * s;
+        let gap = ICON_GAP * s;
+        let y = (layout.breadcrumb_h - size) * 0.5;
+        let mut x = self.traffic_offset(s) + 4.0 * s;
+        let items = [
+            Icon::PanelLeft,
+            Icon::PanelRight,
+            Icon::Bell,
+            Icon::ArrowLeft,
+            Icon::ArrowRight,
+        ];
+        let mut out = Vec::with_capacity(items.len());
+        for icon in items {
+            out.push((icon, [x, y, size, size]));
+            x += size + gap;
+        }
+        out
+    }
+
+    fn tab_start_x(&self, layout: &Layout) -> f32 {
+        layout.center_x
+    }
+
+    fn header_center_icons(&self, layout: &Layout) -> Vec<(Icon, [f32; 4])> {
+        let s = layout.s;
+        let size = ICON_BTN * s;
+        let gap = ICON_GAP * s;
+        let y = layout.breadcrumb_h + (layout.tab_h - size) * 0.5;
+        let edge = layout.center_x + layout.center_w;
+        let mut x = edge - 8.0 * s - size * 3.0 - gap * 2.0;
+        let mut out = Vec::with_capacity(3);
+        for icon in [Icon::Terminal, Icon::Columns2, Icon::Rows2] {
+            out.push((icon, [x, y, size, size]));
+            x += size + gap;
+        }
+        out
+    }
+
+    /// Close button sits just after the right header labels instead of being
+    /// pinned to the panel edge, which left an awkward gap after "Dock".
+    fn header_right_x(&mut self, layout: &Layout) -> [f32; 4] {
+        let s = layout.s;
+        let size = ICON_BTN * s;
+        let y = (layout.breadcrumb_h - size) * 0.5;
+        let small = 20.0 * s;
+        let label_px = (13.0 * s).round();
+        let mut rx = layout.center_x + layout.center_w + 12.0 * s;
+        for label in ["文件", "查找", "保险", "Dock"] {
+            rx += small + 2.0 * s;
+            rx += self.font.text_width(label, label_px);
+            rx += 6.0 * s;
+        }
+        let max_x = layout.center_x + layout.center_w + layout.right_w - 8.0 * s - size;
+        [(rx + 10.0 * s).min(max_x), y, size, size]
+    }
+
+    fn push_icon(
+        &mut self,
+        texts: &mut Vec<TextInstance>,
+        icon: Icon,
+        rect: [f32; 4],
+        px: f32,
+        color: [f32; 4],
+    ) {
+        if let Some(g) = self.font.icon(icon.ch(), px) {
+            if g.w > 0.0 {
+                let cx = rect[0] + rect[2] * 0.5;
+                let cy = rect[1] + rect[3] * 0.5;
+                texts.push(TextInstance {
+                    rect: [(cx - g.w * 0.5).round(), (cy - g.h * 0.5).round(), g.w, g.h],
+                    uv: g.uv,
+                    color,
+                });
+            }
         }
     }
 
@@ -566,44 +770,305 @@ impl Lumen {
         };
 
         // ---- chrome ----------------------------------------------------
-        rects.push(solid([0.0, 0.0, layout.w, layout.tab_h], self.theme.tabbar));
+        // A unified header spans all three panes; side panels run below it.
+        // Native traffic lights overlay the left end of the header.
+        let header_w = layout.center_x + layout.center_w + layout.right_w;
+        if layout.left_w > 0.0 {
+            rects.push(solid(
+                [0.0, 0.0, layout.left_w, layout.h],
+                self.theme.sidebar_bg,
+            ));
+        }
+        if layout.right_w > 0.0 {
+            rects.push(solid(
+                [
+                    layout.center_x + layout.center_w,
+                    0.0,
+                    layout.right_w,
+                    layout.h,
+                ],
+                self.theme.sidebar_bg,
+            ));
+        }
         rects.push(solid(
-            [0.0, layout.content_top - s, layout.w, s],
+            [0.0, 0.0, header_w, layout.content_top],
+            self.theme.sidebar_bg,
+        ));
+        rects.push(solid(
+            [0.0, layout.breadcrumb_h - s, header_w, s],
             self.theme.tabbar_line,
         ));
+        rects.push(solid(
+            [0.0, layout.content_top - s, header_w, s],
+            self.theme.tabbar_line,
+        ));
+        if layout.left_w > 0.0 {
+            rects.push(solid(
+                [layout.left_w - 0.5 * s, 0.0, s, layout.h],
+                self.theme.tabbar_line,
+            ));
+        }
+        if layout.right_w > 0.0 {
+            rects.push(solid(
+                [
+                    layout.center_x + layout.center_w - 0.5 * s,
+                    0.0,
+                    s,
+                    layout.h,
+                ],
+                self.theme.tabbar_line,
+            ));
+        }
+
+        // Header controls: left group, centre layout controls, right panel.
+        let icon_px = (15.0 * s).round();
+        let icon_color = self.theme.sidebar_text;
+        for (icon, r) in self.header_left_icons(&layout) {
+            if self.icon_hover == Some(icon) {
+                rects.push(round(r, self.theme.sidebar_item_hover, 6.0 * s));
+            }
+            self.push_icon(&mut texts, icon, r, icon_px, icon_color);
+        }
+        for (icon, r) in self.header_center_icons(&layout) {
+            if self.icon_hover == Some(icon) {
+                rects.push(round(r, self.theme.sidebar_item_hover, 6.0 * s));
+            }
+            self.push_icon(&mut texts, icon, r, icon_px, icon_color);
+        }
+        if layout.right_w > 0.0 {
+            let right_x = layout.center_x + layout.center_w;
+            let mut rx = right_x + 12.0 * s;
+            let label_px = (13.0 * s).round();
+            let small = 20.0 * s;
+            let small_y = (layout.breadcrumb_h - small) * 0.5;
+            for (icon, label) in [
+                (Icon::Folder, Some("文件")),
+                (Icon::Search, Some("查找")),
+                (Icon::Shield, Some("保险")),
+                (Icon::Dock, Some("Dock")),
+            ] {
+                let r = [rx, small_y, small, small];
+                self.push_icon(&mut texts, icon, r, (13.5 * s).round(), icon_color);
+                rx += small + 2.0 * s;
+                if let Some(label) = label {
+                    let base = small_y
+                        + (small + self.font.ui_ascent_at(label_px)
+                            - self.font.ui_descent_at(label_px))
+                            * 0.5;
+                    let tw = self.font.text_width(label, label_px);
+                    push_text(
+                        &mut self.font,
+                        &mut texts,
+                        0,
+                        label,
+                        rx.round(),
+                        base.round(),
+                        label_px,
+                        icon_color,
+                    );
+                    rx += tw;
+                }
+                rx += 6.0 * s;
+            }
+            let xr = self.header_right_x(&layout);
+            if self.icon_hover == Some(Icon::X) {
+                rects.push(round(xr, self.theme.sidebar_item_hover, 6.0 * s));
+            }
+            self.push_icon(&mut texts, Icon::X, xr, icon_px, icon_color);
+        }
+
+        // ---- breadcrumb row -------------------------------------------
+        if layout.center_w > 0.0 {
+            let crumb_px = (14.5 * s).round();
+            let crumb_h = 14.0 * s;
+            let crumb_y = (layout.breadcrumb_h - crumb_h) * 0.5;
+            let crumb_color = self.theme.tab_text;
+            if let Some(g) = self.font.icon(Icon::Folder.ch(), (13.5 * s).round()) {
+                if g.w > 0.0 {
+                    texts.push(TextInstance {
+                        rect: [
+                            (layout.pad_l - g.left).round(),
+                            (crumb_y + (16.0 * s - g.h) * 0.5).round(),
+                            g.w,
+                            g.h,
+                        ],
+                        uv: g.uv,
+                        color: self.theme.sidebar_text,
+                    });
+                }
+            }
+            let crumb_base = crumb_y
+                + (crumb_h + self.font.ui_ascent_at(crumb_px) - self.font.ui_descent_at(crumb_px))
+                    * 0.5;
+            push_text(
+                &mut self.font,
+                &mut texts,
+                0,
+                "~",
+                (layout.center_x + 30.0 * s).round(),
+                crumb_base.round(),
+                crumb_px,
+                crumb_color,
+            );
+        }
+
+        // ---- left sidebar: session list --------------------------------
+        if layout.left_w > 0.0 {
+            let item_h = 52.0 * s;
+            let item_gap = 6.0 * s;
+            let item_margin = 8.0 * s;
+            let item_px = (13.0 * s).round();
+            let sub_px = (11.0 * s).round();
+            let mut item_y = layout.breadcrumb_h + 8.0 * s;
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let item_w = (layout.left_w - item_margin * 2.0).max(1.0);
+                let active = i == self.active;
+                let hovered = i == self.sidebar_hover;
+                if active || hovered {
+                    let bg = if active {
+                        self.theme.sidebar_item_active
+                    } else {
+                        self.theme.sidebar_item_hover
+                    };
+                    rects.push(round([item_margin, item_y, item_w, item_h], bg, 8.0 * s));
+                }
+                let color = if active {
+                    self.theme.sidebar_item_active_text
+                } else {
+                    self.theme.sidebar_text
+                };
+                let mut label = tab.session.title.clone();
+                while label.chars().count() > 1
+                    && self.font.text_width(&label, item_px) > item_w - 22.0 * s
+                {
+                    label.pop();
+                }
+                let title_base = item_y + 18.0 * s;
+                push_text(
+                    &mut self.font,
+                    &mut texts,
+                    0,
+                    &label,
+                    (item_margin + 12.0 * s).round(),
+                    title_base.round(),
+                    item_px,
+                    color,
+                );
+                let sub_color = if active {
+                    color
+                } else {
+                    [color[0] * 0.65, color[1] * 0.65, color[2] * 0.65, color[3]]
+                };
+                push_text(
+                    &mut self.font,
+                    &mut texts,
+                    0,
+                    "~",
+                    (item_margin + 12.0 * s).round(),
+                    (item_y + 36.0 * s).round(),
+                    sub_px,
+                    sub_color,
+                );
+                item_y += item_h + item_gap;
+            }
+        }
+
+        // ---- right sidebar: files panel --------------------------------
+        if layout.right_w > 0.0 {
+            let right_x = layout.center_x + layout.center_w;
+            let search_px = (13.0 * s).round();
+            let path_y = layout.breadcrumb_h + 10.0 * s;
+            let path_base = path_y + self.font.ui_ascent_at(search_px);
+            push_text(
+                &mut self.font,
+                &mut texts,
+                0,
+                self.tabs
+                    .get(self.active)
+                    .map(|t| t.session.title.as_str())
+                    .unwrap_or("~"),
+                (right_x + 14.0 * s).round(),
+                path_base.round(),
+                search_px,
+                self.theme.sidebar_text,
+            );
+            let search_x = right_x + 12.0 * s;
+            let search_y = path_y + 24.0 * s;
+            let search_w = (layout.right_w - 24.0 * s).max(1.0);
+            let search_h = 30.0 * s;
+            rects.push(round(
+                [search_x, search_y, search_w, search_h],
+                self.theme.panel_input_bg,
+                7.0 * s,
+            ));
+            let search_base = search_y
+                + (search_h + self.font.ui_ascent_at(search_px)
+                    - self.font.ui_descent_at(search_px))
+                    * 0.5;
+            self.push_icon(
+                &mut texts,
+                Icon::Search,
+                [search_x + 8.0 * s, search_y, 16.0 * s, search_h],
+                (13.0 * s).round(),
+                self.theme.sidebar_text,
+            );
+            push_text(
+                &mut self.font,
+                &mut texts,
+                0,
+                "搜索文件",
+                (search_x + 28.0 * s).round(),
+                search_base.round(),
+                search_px,
+                self.theme.sidebar_text,
+            );
+        }
 
         // ---- tab strip -------------------------------------------------
-        let tab_px = (14.5 * s).round();
+        let tab_px = (16.0 * s).round();
         let pill_h = layout.tab_h;
-        let pill_y = layout.title_h;
-        let mut x = 8.0 * s;
+        let pill_y = layout.breadcrumb_h;
+        let mut x = self.tab_start_x(&layout);
         let mut hit_tabs: Vec<(usize, f32, f32)> = Vec::new();
         let mut close_rects: Vec<(usize, f32, f32)> = Vec::new();
         let mut tab_boundaries: Vec<f32> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
-            let label = format!("{}: {}", i + 1, tab.session.title);
+            let label = tab.session.title.clone();
             let label_w = self.font.text_width(&label, tab_px);
-            let tab_w = (label_w + 38.0 * s).max(80.0 * s);
+            let tab_w = (label_w + 40.0 * s).max(96.0 * s);
             let is_active = i == self.active;
             let hovered = i == self.tab_hover;
             if is_active || hovered {
                 let bg = if is_active {
-                    self.theme.tab_active
+                    self.theme.window_bg
                 } else {
                     self.theme.tab_hover
                 };
-                let radius = 6.0 * s;
-                // Top corners rounded, bottom corners square: the tab sits
-                // flush on the terminal area below it.
-                rects.push(round([x, pill_y, tab_w, pill_h], bg, radius));
-                rects.push(solid([x, pill_y + pill_h - radius, tab_w, radius], bg));
+                // Square tab box, flush with the header row.
+                rects.push(solid([x, pill_y, tab_w, pill_h], bg));
             }
             // Keep the label colour identical across active/inactive tabs;
             // the pill background alone indicates the active tab.
             let color = self.theme.tab_text;
-            let tx = x + 10.0 * s;
+            if let Some(g) = self.font.icon(Icon::Terminal.ch(), (15.0 * s).round()) {
+                if g.w > 0.0 {
+                    let icon_box = 22.0 * s;
+                    let ix = x + 8.0 * s;
+                    texts.push(TextInstance {
+                        rect: [
+                            (ix + (icon_box - g.w) * 0.5).round(),
+                            (pill_y + (pill_h - g.h) * 0.5).round(),
+                            g.w,
+                            g.h,
+                        ],
+                        uv: g.uv,
+                        color,
+                    });
+                }
+            }
+            let tx = x + 30.0 * s;
             let base = pill_y
-                + (pill_h + self.font.ascent_at(tab_px) - self.font.descent_at(tab_px)) * 0.5;
+                + (pill_h + self.font.ui_ascent_at(tab_px) - self.font.ui_descent_at(tab_px)) * 0.5;
             push_text(
                 &mut self.font,
                 &mut texts,
@@ -640,63 +1105,25 @@ impl Lumen {
             x += tab_w;
         }
 
-        // Faint separators at tab boundaries: a short, centred line that
-        // sits just left of the next tab so it never cuts into the active
-        // tab's background.
-        let div_h = pill_h * 0.6;
-        let div_y = pill_y + (pill_h - div_h) * 0.5;
-        let div_w = (0.6 * s).max(1.0);
+        // Repaint the selected tab's surface first, then draw the tab
+        // separators over it so every boundary is a full-height line matching
+        // the grid line above the strip.
+        if let Some(&(_, ax0, ax1)) = hit_tabs.iter().find(|(i, _, _)| *i == self.active) {
+            rects.push(solid(
+                [ax0, pill_y, ax1 - ax0, pill_h],
+                self.theme.window_bg,
+            ));
+            rects.push(solid(
+                [ax0, pill_y, ax1 - ax0, 1.0 * s],
+                self.theme.folder_icon,
+            ));
+        }
         for bx in tab_boundaries {
             rects.push(solid(
-                [bx - div_w - 0.5 * s, div_y, div_w, div_h],
-                self.theme.tab_divider,
+                [bx - 0.5 * s, pill_y, s, pill_h],
+                self.theme.tabbar_line,
             ));
         }
-
-        // Separators are drawn after the tabs so they sit between labels, but
-        // the selected tab's surface must win: repaint it last so no divider
-        // colour is visible on top of it.
-        if let Some(&(_, ax0, ax1)) = hit_tabs.iter().find(|(i, _, _)| *i == self.active) {
-            let radius = 6.0 * s;
-            rects.push(round(
-                [ax0, pill_y, ax1 - ax0, pill_h],
-                self.theme.tab_active,
-                radius,
-            ));
-            rects.push(solid(
-                [ax0, pill_y + pill_h - radius, ax1 - ax0, radius],
-                self.theme.tab_active,
-            ));
-        }
-
-        // plus button
-        let plus_size = 16.0 * s;
-        let plus_y = layout.title_h + (layout.tab_h - plus_size) * 0.5;
-        let plus_x = x + 6.0 * s;
-        let plus_rect = [plus_x, plus_y, plus_size, plus_size];
-        let plus_bg = if self.plus_hover {
-            srgb(0x3d4040, 1.0)
-        } else {
-            self.theme.plus_bg
-        };
-        rects.push(RectInstance {
-            rect: plus_rect,
-            color: plus_bg,
-            params: [4.0 * s, 1.0 * s, 0.0, 0.0],
-            border_color: self.theme.plus_border,
-        });
-        let plus_px = (12.0 * s).round();
-        let (pw, pbase) = self.ui_text_center("+", plus_px, plus_y, plus_size);
-        push_text(
-            &mut self.font,
-            &mut texts,
-            0,
-            "+",
-            (plus_x + (plus_size - pw) * 0.5).round(),
-            pbase,
-            plus_px,
-            self.theme.plus_text,
-        );
 
         // ---- terminal grid --------------------------------------------
         let mut cursor_cell: Option<(u16, u16, CursorStyle, bool)> = None;
@@ -864,7 +1291,7 @@ impl Lumen {
                 // Keep the right edge fixed and grow leftwards on hover/drag.
                 let interactive = self.scrollbar_hover || self.scroll_drag.is_some();
                 let bar_w = if interactive { 12.0 * s } else { 7.0 * s };
-                let bar_x = layout.w - 3.0 * s - bar_w;
+                let bar_x = layout.center_x + layout.center_w - 3.0 * s - bar_w;
                 let thumb_color = if interactive {
                     self.theme.scrollbar_thumb_hover
                 } else {
@@ -990,11 +1417,11 @@ impl Lumen {
                 let pad = 12.0 * s;
                 let hw = tw + pad * 2.0;
                 let hh = 28.0 * s;
-                let hx = layout.w - hw - 18.0 * s;
+                let hx = layout.center_x + layout.center_w - hw - 18.0 * s;
                 let hy = layout.h - hh - 16.0 * s;
                 rects.push(round([hx, hy, hw, hh], self.theme.hud_bg, 8.0 * s));
-                let base =
-                    hy + (hh + self.font.ascent_at(hud_px) - self.font.descent_at(hud_px)) * 0.5;
+                let base = hy
+                    + (hh + self.font.ui_ascent_at(hud_px) - self.font.ui_descent_at(hud_px)) * 0.5;
                 push_text(
                     &mut self.font,
                     &mut texts,
@@ -1013,44 +1440,138 @@ impl Lumen {
             r.upload_glyphs(uploads);
             r.render(self.theme.window_bg, &rects, &texts, self.post);
         }
-        self.hover_hit(layout, &close_rects, plus_rect);
+        self.hover_hit(layout, &close_rects);
     }
 
-    fn hover_hit(&mut self, layout: Layout, close_rects: &[(usize, f32, f32)], plus: [f32; 4]) {
+    fn hover_hit(&mut self, layout: Layout, close_rects: &[(usize, f32, f32)]) {
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
-        let mut plus_hover = false;
-        if mx >= plus[0] && mx <= plus[0] + plus[2] && my >= plus[1] && my <= plus[1] + plus[3] {
-            plus_hover = true;
+
+        let mut icon_hover = None;
+        for (icon, r) in self
+            .header_left_icons(&layout)
+            .into_iter()
+            .chain(self.header_center_icons(&layout))
+        {
+            if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
+                icon_hover = Some(icon);
+            }
         }
+        if layout.right_w > 0.0 {
+            let r = self.header_right_x(&layout);
+            if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
+                icon_hover = Some(Icon::X);
+            }
+        }
+
         let mut tab_hover = usize::MAX;
         let mut close_hover = usize::MAX;
-        let tab_px = (14.5 * layout.s).round();
-        let mut x = 8.0 * layout.s;
+        let item_h = 52.0 * layout.s;
+        let item_gap = 6.0 * layout.s;
+        let item_margin = 8.0 * layout.s;
+        let mut sidebar_hover = usize::MAX;
+        if layout.left_w > 0.0 && mx >= item_margin && mx <= layout.left_w - item_margin {
+            let top = layout.breadcrumb_h + 8.0 * layout.s;
+            if my >= top {
+                let slot = item_h + item_gap;
+                let idx = ((my - top) / slot).floor() as i64;
+                let y0 = top + idx as f32 * slot;
+                if idx >= 0 && my <= y0 + item_h && (idx as usize) < self.tabs.len() {
+                    sidebar_hover = idx as usize;
+                }
+            }
+        }
+        let tab_px = (16.0 * layout.s).round();
+        let mut x = self.tab_start_x(&layout);
+        let pill_h = layout.tab_h;
+        let y0 = layout.breadcrumb_h;
         for (i, tab) in self.tabs.iter().enumerate() {
-            let label = format!("{}: {}", i + 1, tab.session.title);
+            let label = tab.session.title.clone();
             let label_w = self.font.text_width(&label, tab_px);
-            let tab_w = (label_w + 38.0 * layout.s).max(80.0 * layout.s);
-            let pill_h = layout.tab_h;
-            let y0 = layout.title_h;
+            let tab_w = (label_w + 40.0 * layout.s).max(96.0 * layout.s);
             if my >= y0 && my <= y0 + pill_h && mx >= x && mx <= x + tab_w {
                 tab_hover = i;
             }
             x += tab_w;
         }
         for &(i, x0, x1) in close_rects {
-            if mx >= x0 && mx <= x1 && my >= layout.title_h && my <= layout.content_top {
+            if mx >= x0 && mx <= x1 && my >= y0 && my <= y0 + pill_h {
                 close_hover = i;
             }
         }
-        if plus_hover != self.plus_hover
+        if icon_hover != self.icon_hover
             || tab_hover != self.tab_hover
             || close_hover != self.close_hover
+            || sidebar_hover != self.sidebar_hover
         {
-            self.plus_hover = plus_hover;
+            self.icon_hover = icon_hover;
             self.tab_hover = tab_hover;
             self.close_hover = close_hover;
+            self.sidebar_hover = sidebar_hover;
             if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    fn divider_at(&self, layout: &Layout, x: f32, y: f32) -> Option<Side> {
+        let tol = 5.0 * layout.s;
+        if y < 0.0 {
+            return None;
+        }
+        if layout.left_w > 0.0 && (x - layout.left_w).abs() <= tol {
+            return Some(Side::Left);
+        }
+        if layout.right_w > 0.0 {
+            let edge = layout.center_x + layout.center_w;
+            if (x - edge).abs() <= tol {
+                return Some(Side::Right);
+            }
+        }
+        None
+    }
+
+    fn apply_sidebar_drag(&mut self, layout: &Layout, x: f32) {
+        let Some(drag) = self.sidebar_drag else {
+            return;
+        };
+        let s = layout.s;
+        let total_w = (layout.center_x + layout.center_w + layout.right_w) / s;
+        let other = match drag.side {
+            Side::Left => layout.right_w / s,
+            Side::Right => layout.left_w / s,
+        };
+        let (min, delta) = match drag.side {
+            // Left grows when dragged right; right grows when dragged left.
+            Side::Left => (LEFT_W, (x - drag.start_x) / s),
+            Side::Right => (RIGHT_W, (drag.start_x - x) / s),
+        };
+        let max = (total_w - other - 320.0).clamp(min, 480.0);
+        let value = (drag.start_width + delta).clamp(min, max);
+        match drag.side {
+            Side::Left => self.left_width = Some(value),
+            Side::Right => self.right_width = Some(value),
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn update_divider_hover(&mut self, layout: &Layout, x: f32, y: f32) {
+        let over_scrollbar = self.scrollbar_contains(layout, x, y);
+        let hit = if over_scrollbar {
+            None
+        } else {
+            self.divider_at(layout, x, y)
+        };
+        if hit != self.divider_hover {
+            self.divider_hover = hit;
+            if let Some(w) = &self.window {
+                w.set_cursor(if hit.is_some() {
+                    CursorIcon::EwResize
+                } else {
+                    CursorIcon::Default
+                });
                 w.request_redraw();
             }
         }
@@ -1059,8 +1580,8 @@ impl Lumen {
     fn scrollbar_contains(&self, layout: &Layout, x: f32, y: f32) -> bool {
         self.scrollbar
             .map(|g| {
-                x >= layout.w - 16.0 * layout.s
-                    && x <= layout.w
+                x >= layout.center_x + layout.center_w - 16.0 * layout.s
+                    && x <= layout.center_x + layout.center_w
                     && y >= g.track_y
                     && y <= g.track_y + g.track_h
             })
@@ -1250,18 +1771,30 @@ impl Lumen {
         }
     }
 
-    fn ui_text_center(&mut self, text: &str, px: f32, top: f32, height: f32) -> (f32, f32) {
-        let w = self.font.text_width(text, px);
-        let base = top + (height + self.font.ascent_at(px) - self.font.descent_at(px)) * 0.5;
-        (w, base.round())
-    }
-
     fn on_click(&mut self, el: &ActiveEventLoop) {
         let layout = self.layout();
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
 
         if self.try_begin_scrollbar_drag(&layout, mx, my) {
+            return;
+        }
+        if let Some(side) = self.divider_at(&layout, mx, my) {
+            let start_width = match side {
+                Side::Left => self.left_width.unwrap_or(LEFT_W),
+                Side::Right => self.right_width.unwrap_or(RIGHT_W),
+            };
+            self.sidebar_drag = Some(SidebarDrag {
+                side,
+                start_x: mx,
+                start_width,
+            });
+            self.divider_hover = Some(side);
+            if let Some(w) = &self.window {
+                w.set_cursor(CursorIcon::EwResize);
+                w.focus_window();
+                w.request_redraw();
+            }
             return;
         }
 
@@ -1275,13 +1808,65 @@ impl Lumen {
             return;
         }
         if my < layout.content_top {
-            let tab_px = (14.5 * layout.s).round();
-            let mut x = 8.0 * layout.s;
+            // Native traffic lights own the very left of the header.
+            if mx < self.traffic_offset(layout.s) {
+                return;
+            }
+            for (icon, r) in self.header_left_icons(&layout) {
+                if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
+                    match icon {
+                        Icon::PanelLeft => self.sidebar_collapsed = !self.sidebar_collapsed,
+                        Icon::PanelRight => self.right_collapsed = !self.right_collapsed,
+                        _ => {}
+                    }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+            }
+            if layout.right_w > 0.0 {
+                let r = self.header_right_x(&layout);
+                if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
+                    self.right_collapsed = true;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+            }
+            for (icon, r) in self.header_center_icons(&layout) {
+                if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
+                    if icon == Icon::Terminal {
+                        self.new_tab(el);
+                        return;
+                    }
+                    if icon == Icon::PanelRight {
+                        self.right_collapsed = !self.right_collapsed;
+                    }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+            }
+
+            if my < layout.breadcrumb_h {
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(w) = &self.window {
+                        let _ = w.drag_window();
+                    }
+                }
+                return;
+            }
+            let tab_px = (16.0 * layout.s).round();
+            let mut x = self.tab_start_x(&layout);
             let mut action: Option<(u8, usize)> = None;
             for (i, tab) in self.tabs.iter().enumerate() {
-                let label = format!("{}: {}", i + 1, tab.session.title);
+                let label = tab.session.title.clone();
                 let label_w = self.font.text_width(&label, tab_px);
-                let tab_w = (label_w + 38.0 * layout.s).max(80.0 * layout.s);
+                let tab_w = (label_w + 40.0 * layout.s).max(96.0 * layout.s);
                 let close_cx = x + tab_w - 16.0 * layout.s;
                 if mx >= x && mx <= x + tab_w {
                     if (mx - close_cx).abs() <= 9.0 * layout.s {
@@ -1293,26 +1878,49 @@ impl Lumen {
                 }
                 x += tab_w;
             }
-            let plus_size = 16.0 * layout.s;
-            let plus_y = layout.title_h + (layout.tab_h - plus_size) * 0.5;
-            let plus_x = x + 6.0 * layout.s;
-            if action.is_none()
-                && mx >= plus_x
-                && mx <= plus_x + plus_size
-                && my >= plus_y
-                && my <= plus_y + plus_size
-            {
-                self.new_tab(el);
-                return;
-            }
             match action {
                 Some((1, i)) => {
                     self.active = i;
                     self.close_active(el);
                 }
                 Some((0, i)) => self.select_tab(i),
-                _ => {}
+                _ => {
+                    // Double-clicking the empty tab strip opens a new tab.
+                    let now = Instant::now();
+                    let double = self.last_tab_click.is_some_and(|(t, (x0, y0))| {
+                        now.duration_since(t) < Duration::from_millis(400)
+                            && (mx - x0).abs() < 20.0
+                            && (my - y0).abs() < 20.0
+                    });
+                    self.last_tab_click = Some((now, (mx, my)));
+                    if double {
+                        self.last_tab_click = None;
+                        self.new_tab(el);
+                        return;
+                    }
+                }
             }
+            return;
+        }
+        if layout.left_w > 0.0 && mx < layout.left_w {
+            let item_h = 52.0 * layout.s;
+            let item_gap = 6.0 * layout.s;
+            let item_margin = 8.0 * layout.s;
+            if mx >= item_margin && mx <= layout.left_w - item_margin && my >= layout.breadcrumb_h {
+                let top = layout.breadcrumb_h + 8.0 * layout.s;
+                let slot = item_h + item_gap;
+                let idx = ((my - top) / slot).floor() as i64;
+                let y0 = top + idx as f32 * slot;
+                if idx >= 0 && my <= y0 + item_h {
+                    let idx = idx as usize;
+                    if idx < self.tabs.len() {
+                        self.select_tab(idx);
+                    }
+                }
+            }
+            return;
+        }
+        if layout.right_w > 0.0 && mx >= layout.center_x + layout.center_w {
             return;
         }
         if let Some(cell) = self.cell_at(&layout, mx, my) {
@@ -1353,12 +1961,16 @@ impl Lumen {
 }
 
 struct Layout {
-    w: f32,
     h: f32,
     s: f32,
     title_h: f32,
+    breadcrumb_h: f32,
     tab_h: f32,
     content_top: f32,
+    left_w: f32,
+    right_w: f32,
+    center_x: f32,
+    center_w: f32,
     pad_l: f32,
     pad_t: f32,
     cell_w: f32,
@@ -1443,13 +2055,14 @@ fn push_text(
     color: [f32; 4],
 ) {
     let mut gx = x;
-    let adv = font.advance_at(px).round().max(1.0);
+    let _ = style;
     for ch in text.chars() {
+        let step = font.ui_advance(ch, px);
         if ch == ' ' {
-            gx += adv;
+            gx += step;
             continue;
         }
-        if let Some(g) = font.glyph(style, ch, px) {
+        if let Some(g) = font.ui_glyph(ch, px) {
             if g.w > 0.0 {
                 texts.push(TextInstance {
                     rect: [(gx + g.left).round(), (baseline - g.top).round(), g.w, g.h],
@@ -1458,7 +2071,7 @@ fn push_text(
                 });
             }
         }
-        gx += adv;
+        gx += step;
     }
 }
 
@@ -1467,11 +2080,21 @@ impl ApplicationHandler<Msg> for Lumen {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("zsh")
             .with_inner_size(LogicalSize::new(1080.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(560.0, 360.0))
+            .with_min_inner_size(LogicalSize::new(900.0, 480.0))
             .with_resizable(true);
+        // Unified custom header: extend the content under a transparent
+        // titlebar while keeping the native traffic lights.
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true)
+                .with_fullsize_content_view(true);
+        }
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -1502,7 +2125,19 @@ impl ApplicationHandler<Msg> for Lumen {
                 self.selection = None;
                 self.press_cell = None;
                 self.scroll_drag = None;
+                self.sidebar_drag = None;
+                self.divider_hover = None;
                 self.scrollbar_hover = false;
+                let grew =
+                    size.width > self.last_window_size.0 || size.height > self.last_window_size.1;
+                self.last_window_size = (size.width, size.height);
+                if grew {
+                    // Entering fullscreen (or enlarging): never let a stale
+                    // exit guard keep the icons in the windowed position.
+                    self.traffic_exit_until = None;
+                } else if self.was_fullscreen {
+                    self.traffic_exit_until = Some(Instant::now() + Duration::from_millis(700));
+                }
                 if let Some(r) = &mut self.renderer {
                     r.resize(size.width.max(1), size.height.max(1));
                 }
@@ -1526,6 +2161,8 @@ impl ApplicationHandler<Msg> for Lumen {
                 self.focused = f;
                 self.press_cell = None;
                 self.scroll_drag = None;
+                self.sidebar_drag = None;
+                self.divider_hover = None;
                 self.scrollbar_hover = false;
                 self.cursor_on = true;
                 self.blink_at = Instant::now() + Duration::from_millis(530);
@@ -1536,11 +2173,16 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = position;
                 let layout = self.layout();
+                if self.sidebar_drag.is_some() {
+                    self.apply_sidebar_drag(&layout, position.x as f32);
+                    return;
+                }
                 if let Some(drag) = self.scroll_drag {
                     self.scrollbar_hover = true;
                     self.apply_scrollbar_y(position.y as f32, drag.grab);
                     return;
                 }
+                self.update_divider_hover(&layout, position.x as f32, position.y as f32);
                 let sb_hover =
                     self.scrollbar_contains(&layout, position.x as f32, position.y as f32);
                 if sb_hover != self.scrollbar_hover {
@@ -1575,21 +2217,17 @@ impl ApplicationHandler<Msg> for Lumen {
                     }
                 }
                 let mut close_rects = Vec::new();
-                let tab_px = (14.5 * layout.s).round();
-                let mut x = 8.0 * layout.s;
+                let tab_px = (16.0 * layout.s).round();
+                let mut x = self.tab_start_x(&layout);
                 for (i, tab) in self.tabs.iter().enumerate() {
-                    let label = format!("{}: {}", i + 1, tab.session.title);
+                    let label = tab.session.title.clone();
                     let label_w = self.font.text_width(&label, tab_px);
-                    let tab_w = (label_w + 38.0 * layout.s).max(80.0 * layout.s);
+                    let tab_w = (label_w + 40.0 * layout.s).max(96.0 * layout.s);
                     let cx = x + tab_w - 16.0 * layout.s;
                     close_rects.push((i, cx - 9.0 * layout.s, cx + 9.0 * layout.s));
                     x += tab_w;
                 }
-                let plus_size = 16.0 * layout.s;
-                let plus_y = layout.title_h + (layout.tab_h - plus_size) * 0.5;
-                let plus_x = x + 6.0 * layout.s;
-                let plus = [plus_x, plus_y, plus_size, plus_size];
-                self.hover_hit(layout, &close_rects, plus);
+                self.hover_hit(layout, &close_rects);
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -1603,6 +2241,13 @@ impl ApplicationHandler<Msg> for Lumen {
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.sidebar_drag.take().is_some() {
+                    if let Some(w) = &self.window {
+                        w.set_cursor(CursorIcon::Default);
+                        w.request_redraw();
+                    }
+                    return;
+                }
                 if self.scroll_drag.take().is_some() {
                     if let Some(w) = &self.window {
                         w.request_redraw();
