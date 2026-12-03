@@ -150,6 +150,8 @@ impl Pane {
 enum PaneNode {
     Leaf(Box<Pane>),
     Split {
+        /// Stable key used while dragging this split's divider.
+        key: u64,
         dir: SplitDir,
         ratio: f32,
         first: Box<PaneNode>,
@@ -229,10 +231,11 @@ fn split_node(node: &mut PaneNode, target: u64, dir: SplitDir, new: &mut Option<
                 unreachable!()
             };
             let old: Box<PaneNode> = Box::new(PaneNode::Leaf(old));
-            let new: Box<PaneNode> = Box::new(PaneNode::Leaf(Box::new(
-                new.take().expect("new pane consumed once"),
-            )));
+            let pane = new.take().expect("new pane consumed once");
+            let key = pane.id;
+            let new: Box<PaneNode> = Box::new(PaneNode::Leaf(Box::new(pane)));
             *node = PaneNode::Split {
+                key,
                 dir,
                 ratio: 0.5,
                 first: old,
@@ -248,11 +251,32 @@ fn split_node(node: &mut PaneNode, target: u64, dir: SplitDir, new: &mut Option<
     }
 }
 
+fn set_split_ratio(node: &mut PaneNode, key: u64, ratio: f32) -> bool {
+    match node {
+        PaneNode::Split {
+            key: k,
+            ratio: r,
+            first,
+            second,
+            ..
+        } => {
+            if *k == key {
+                *r = ratio;
+                true
+            } else {
+                set_split_ratio(first, key, ratio) || set_split_ratio(second, key, ratio)
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Remove a leaf from the tree, collapsing its parent split into the sibling.
 fn remove_node(node: PaneNode, target: u64) -> Option<PaneNode> {
     match node {
         PaneNode::Leaf(p) => (p.id != target).then_some(PaneNode::Leaf(p)),
         PaneNode::Split {
+            key,
             dir,
             ratio,
             first,
@@ -262,6 +286,7 @@ fn remove_node(node: PaneNode, target: u64) -> Option<PaneNode> {
             (Some(first), None) => Some(first),
             (None, Some(second)) => Some(second),
             (Some(first), Some(second)) => Some(PaneNode::Split {
+                key,
                 dir,
                 ratio,
                 first: Box::new(first),
@@ -270,6 +295,16 @@ fn remove_node(node: PaneNode, target: u64) -> Option<PaneNode> {
         },
         PaneNode::Empty => None,
     }
+}
+
+#[derive(Clone, Copy)]
+struct DividerGeom {
+    key: u64,
+    dir: SplitDir,
+    /// The 1pt gap line between the two panes.
+    rect: [f32; 4],
+    /// Full area of the split node, used to compute the drag ratio.
+    area: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -334,6 +369,14 @@ struct SidebarDrag {
     start_width: f32,
 }
 
+#[derive(Clone, Copy)]
+struct PaneDrag {
+    key: u64,
+    dir: SplitDir,
+    area: [f32; 4],
+    gap: f32,
+}
+
 struct Lumen {
     proxy: EventLoopProxy<Msg>,
     window: Option<Arc<Window>>,
@@ -381,6 +424,7 @@ struct Lumen {
     left_width: Option<f32>,
     right_width: Option<f32>,
     sidebar_drag: Option<SidebarDrag>,
+    pane_drag: Option<PaneDrag>,
     divider_hover: Option<Side>,
     last_tab_click: Option<(Instant, (f32, f32))>,
     pty_redraw_deadline: Option<Instant>,
@@ -434,6 +478,7 @@ impl Lumen {
             left_width: None,
             right_width: None,
             sidebar_drag: None,
+            pane_drag: None,
             divider_hover: None,
             last_tab_click: None,
             pty_redraw_deadline: None,
@@ -1724,7 +1769,7 @@ impl Lumen {
 
         // ---- split dividers ------------------------------------------
         for d in &layout.dividers {
-            rects.push(solid(*d, self.theme.tabbar_line));
+            rects.push(solid(d.rect, self.theme.tabbar_line));
         }
 
         // ---- terminal grid --------------------------------------------
@@ -2177,6 +2222,56 @@ impl Lumen {
         None
     }
 
+    fn pane_divider_at(&self, layout: &Layout, x: f32, y: f32) -> Option<DividerGeom> {
+        let tol = 4.0 * layout.s;
+        let header = TAB_H * layout.s;
+        layout
+            .dividers
+            .iter()
+            .find(|d| {
+                let area = d.area;
+                let rect = d.rect;
+                match d.dir {
+                    SplitDir::Columns => {
+                        x >= rect[0] - tol
+                            && x <= rect[0] + rect[2] + tol
+                            && y >= area[1] + header
+                            && y <= area[1] + area[3]
+                    }
+                    SplitDir::Rows => {
+                        y >= rect[1] - tol
+                            && y <= rect[1] + rect[3]
+                            && x >= area[0]
+                            && x <= area[0] + area[2]
+                    }
+                }
+            })
+            .copied()
+    }
+
+    fn apply_pane_drag(&mut self, layout: &Layout, x: f32, y: f32) {
+        let Some(drag) = self.pane_drag else {
+            return;
+        };
+        let s = layout.s;
+        let (min_first, min_second) = match drag.dir {
+            SplitDir::Columns => (260.0 * s, 260.0 * s),
+            SplitDir::Rows => (120.0 * s, 120.0 * s),
+        };
+        let (start, extent, pos) = match drag.dir {
+            SplitDir::Columns => (drag.area[0], (drag.area[2] - drag.gap).max(1.0), x),
+            SplitDir::Rows => (drag.area[1], (drag.area[3] - drag.gap).max(1.0), y),
+        };
+        let lo = min_first.min(extent * 0.5) / extent;
+        let hi = 1.0 - min_second.min(extent * 0.5) / extent;
+        let ratio = ((pos - start) / extent).clamp(lo, hi);
+        if set_split_ratio(&mut self.root, drag.key, ratio) {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
     fn apply_sidebar_drag(&mut self, layout: &Layout, x: f32) {
         let Some(drag) = self.sidebar_drag else {
             return;
@@ -2205,19 +2300,31 @@ impl Lumen {
 
     fn update_divider_hover(&mut self, layout: &Layout, x: f32, y: f32) {
         let over_scrollbar = self.scrollbar_contains(layout, x, y);
-        let hit = if over_scrollbar {
+        let side = if over_scrollbar {
             None
         } else {
             self.divider_at(layout, x, y)
         };
-        if hit != self.divider_hover {
-            self.divider_hover = hit;
+        let pane_div = if side.is_none() && !over_scrollbar {
+            self.pane_divider_at(layout, x, y)
+        } else {
+            None
+        };
+        let cursor = if side.is_some() {
+            CursorIcon::EwResize
+        } else {
+            match pane_div {
+                Some(d) if d.dir == SplitDir::Columns => CursorIcon::EwResize,
+                Some(_) => CursorIcon::NsResize,
+                None => CursorIcon::Default,
+            }
+        };
+        if let Some(w) = &self.window {
+            w.set_cursor(cursor);
+        }
+        if side != self.divider_hover {
+            self.divider_hover = side;
             if let Some(w) = &self.window {
-                w.set_cursor(if hit.is_some() {
-                    CursorIcon::EwResize
-                } else {
-                    CursorIcon::Default
-                });
                 w.request_redraw();
             }
         }
@@ -2440,6 +2547,23 @@ impl Lumen {
             self.divider_hover = Some(side);
             if let Some(w) = &self.window {
                 w.set_cursor(CursorIcon::EwResize);
+                w.focus_window();
+                w.request_redraw();
+            }
+            return;
+        }
+        if let Some(d) = self.pane_divider_at(&layout, mx, my) {
+            self.pane_drag = Some(PaneDrag {
+                key: d.key,
+                dir: d.dir,
+                area: d.area,
+                gap: PANE_GAP * layout.s,
+            });
+            if let Some(w) = &self.window {
+                w.set_cursor(match d.dir {
+                    SplitDir::Columns => CursorIcon::EwResize,
+                    SplitDir::Rows => CursorIcon::NsResize,
+                });
                 w.focus_window();
                 w.request_redraw();
             }
@@ -2693,7 +2817,7 @@ struct Layout {
     focus_right: f32,
     focus_bottom: f32,
     panes: Vec<PaneGeom>,
-    dividers: Vec<[f32; 4]>,
+    dividers: Vec<DividerGeom>,
 }
 
 /// Right edge of the chip area, leaving equal padding on both sides of the
@@ -2752,11 +2876,12 @@ fn collect_panes(
     m: PaneMetrics,
     focused: u64,
     panes: &mut Vec<PaneGeom>,
-    dividers: &mut Vec<[f32; 4]>,
+    dividers: &mut Vec<DividerGeom>,
 ) {
     match node {
         PaneNode::Leaf(p) => panes.push(pane_geom(p.id, rect, m, p.id == focused)),
         PaneNode::Split {
+            key,
             dir,
             ratio,
             first,
@@ -2786,7 +2911,12 @@ fn collect_panes(
                     )
                 }
             };
-            dividers.push(divider);
+            dividers.push(DividerGeom {
+                key: *key,
+                dir: *dir,
+                rect: divider,
+                area: rect,
+            });
             collect_panes(first, a, m, focused, panes, dividers);
             collect_panes(second, b, m, focused, panes, dividers);
         }
@@ -2971,6 +3101,7 @@ impl ApplicationHandler<Msg> for Lumen {
                 self.press_cell = None;
                 self.scroll_drag = None;
                 self.sidebar_drag = None;
+                self.pane_drag = None;
                 self.divider_hover = None;
                 self.scrollbar_hover = false;
                 let grew =
@@ -3007,6 +3138,7 @@ impl ApplicationHandler<Msg> for Lumen {
                 self.press_cell = None;
                 self.scroll_drag = None;
                 self.sidebar_drag = None;
+                self.pane_drag = None;
                 self.divider_hover = None;
                 self.scrollbar_hover = false;
                 self.cursor_on = true;
@@ -3025,6 +3157,10 @@ impl ApplicationHandler<Msg> for Lumen {
                 if let Some(drag) = self.scroll_drag {
                     self.scrollbar_hover = true;
                     self.apply_scrollbar_y(position.y as f32, drag.grab);
+                    return;
+                }
+                if self.pane_drag.is_some() {
+                    self.apply_pane_drag(&layout, position.x as f32, position.y as f32);
                     return;
                 }
                 self.update_divider_hover(&layout, position.x as f32, position.y as f32);
@@ -3075,6 +3211,13 @@ impl ApplicationHandler<Msg> for Lumen {
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.pane_drag.take().is_some() {
+                    if let Some(w) = &self.window {
+                        w.set_cursor(CursorIcon::Default);
+                        w.request_redraw();
+                    }
+                    return;
+                }
                 if self.sidebar_drag.take().is_some() {
                     if let Some(w) = &self.window {
                         w.set_cursor(CursorIcon::Default);
