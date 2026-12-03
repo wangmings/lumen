@@ -111,7 +111,7 @@ impl FontSet {
             cell_h: 0.0,
             baseline: 0.0,
             scale,
-            base_pt: 19.0,
+            base_pt: 16.0,
         };
         set.set_scale(scale);
         set

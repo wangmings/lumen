@@ -31,6 +31,8 @@ const LEFT_W: f32 = 240.0;
 const RIGHT_W: f32 = 280.0;
 const TRAFFIC_W: f32 = 70.0;
 const ICON_BTN: f32 = 22.0;
+const SCROLLBAR_W: f32 = 7.0;
+const SCROLLBAR_W_MAX: f32 = 12.0;
 const ICON_GAP: f32 = 2.0;
 
 pub enum Msg {
@@ -144,6 +146,8 @@ struct Lumen {
     sel_tab: usize,
     scrollbar: Option<ScrollbarGeom>,
     scrollbar_hover: bool,
+    scrollbar_needed: bool,
+    scrollbar_visible_until: Option<Instant>,
     scroll_drag: Option<ScrollDrag>,
     sidebar_hover: usize,
     icon_hover: Option<Icon>,
@@ -184,7 +188,7 @@ impl Lumen {
             active: 0,
             next_id: 1,
             scale: 1.0,
-            font_pt: 19.0,
+            font_pt: 16.0,
             grid: (24, 80),
             mods: ModifiersState::empty(),
             focused: true,
@@ -200,6 +204,8 @@ impl Lumen {
             sel_tab: 0,
             scrollbar: None,
             scrollbar_hover: false,
+            scrollbar_needed: false,
+            scrollbar_visible_until: None,
             scroll_drag: None,
             sidebar_hover: usize::MAX,
             icon_hover: None,
@@ -255,12 +261,13 @@ impl Lumen {
         let center_w = (w - left_w - right_w).max(200.0 * s);
 
         let pad = 6.0 * s;
+        let pad_r = (SCROLLBAR_W_MAX + 2.0) * s;
         let pad_l = center_x + 8.0 * s;
         let pad_t = pad;
 
         // Fit an integer number of cells inside the fixed insets, then stretch
-        // the cell pitch so the margins stay exact (left 8, other sides 6).
-        let avail_w = (center_w - 8.0 * s - pad).max(1.0);
+        // the cell pitch so the margins stay exact (left 8, right 18).
+        let avail_w = (center_w - 8.0 * s - pad_r).max(1.0);
         let cols = ((avail_w / self.font.cell_w).floor() as i64).max(10) as u16;
         let cell_w = avail_w / cols as f32;
 
@@ -1292,7 +1299,13 @@ impl Lumen {
             // Scrollbar: only when the grid holds more rows than the viewport.
             let total = snap.scroll.total as f32;
             let visible = snap.scroll.len as f32;
-            if total > visible && visible > 0.0 {
+            self.scrollbar_needed = total > visible && visible > 0.0;
+            let scroll_active = self.scrollbar_hover
+                || self.scroll_drag.is_some()
+                || self
+                    .scrollbar_visible_until
+                    .is_some_and(|until| until > Instant::now());
+            if total > visible && visible > 0.0 && scroll_active {
                 let track_y = layout.content_top + layout.pad_t;
                 let track_h = layout.rows as f32 * layout.cell_h;
                 let thumb_h = (track_h * visible / total).clamp(18.0 * s, track_h);
@@ -1302,8 +1315,12 @@ impl Lumen {
 
                 // Keep the right edge fixed and grow leftwards on hover/drag.
                 let interactive = self.scrollbar_hover || self.scroll_drag.is_some();
-                let bar_w = if interactive { 12.0 * s } else { 7.0 * s };
-                let bar_x = layout.center_x + layout.center_w - 3.0 * s - bar_w;
+                let bar_w = if interactive {
+                    SCROLLBAR_W_MAX * s
+                } else {
+                    SCROLLBAR_W * s
+                };
+                let bar_x = layout.center_x + layout.center_w - bar_w;
                 let thumb_color = if interactive {
                     self.theme.scrollbar_thumb_hover
                 } else {
@@ -1600,14 +1617,13 @@ impl Lumen {
     }
 
     fn scrollbar_contains(&self, layout: &Layout, x: f32, y: f32) -> bool {
-        self.scrollbar
-            .map(|g| {
-                x >= layout.center_x + layout.center_w - 16.0 * layout.s
-                    && x <= layout.center_x + layout.center_w
-                    && y >= g.track_y
-                    && y <= g.track_y + g.track_h
-            })
-            .unwrap_or(false)
+        if !self.scrollbar_needed {
+            return false;
+        }
+        let edge = layout.center_x + layout.center_w;
+        let top = layout.content_top + layout.pad_t;
+        let bottom = top + layout.rows as f32 * layout.cell_h;
+        x >= edge - (SCROLLBAR_W_MAX + 4.0) * layout.s && x <= edge && y >= top && y <= bottom
     }
 
     fn try_begin_scrollbar_drag(&mut self, layout: &Layout, x: f32, y: f32) -> bool {
@@ -1972,6 +1988,10 @@ impl Lumen {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        self.scrollbar_visible_until = Some(Instant::now() + Duration::from_millis(1200));
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
         let cell_h = self.layout().cell_h;
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, y) => y,
@@ -2384,6 +2404,16 @@ impl ApplicationHandler<Msg> for Lumen {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let mut next = now + Duration::from_millis(530);
+        if let Some(until) = self.scrollbar_visible_until {
+            if now >= until {
+                self.scrollbar_visible_until = None;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            } else {
+                next = next.min(until);
+            }
+        }
         if let Some(deadline) = self.pty_redraw_deadline {
             let due = self
                 .pty_redraw_cap
