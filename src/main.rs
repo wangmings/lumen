@@ -90,12 +90,54 @@ enum SplitDir {
     Rows,
 }
 
-struct Pane {
+struct PaneTab {
     id: u64,
     session: Session,
     /// `(rows, cols, cell_w, cell_h)` last pushed to the PTY, so window
     /// resizes only send a SIGWINCH when the pane's grid really changed.
     grid: (u16, u16, u32, u32),
+}
+
+impl PaneTab {
+    fn title(&self) -> String {
+        self.session.title.clone()
+    }
+}
+
+/// A terminal pane owns its own list of tabs and renders its own tab strip.
+struct Pane {
+    id: u64,
+    tabs: Vec<PaneTab>,
+    active: usize,
+}
+
+impl Pane {
+    fn new(id: u64, tab: PaneTab) -> Self {
+        Self {
+            id,
+            tabs: vec![tab],
+            active: 0,
+        }
+    }
+
+    fn active_tab(&self) -> Option<&PaneTab> {
+        self.tabs
+            .get(self.active.min(self.tabs.len().saturating_sub(1)))
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut PaneTab> {
+        let active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.tabs.get_mut(active)
+    }
+
+    fn title(&self) -> String {
+        self.active_tab().map(|t| t.title()).unwrap_or_default()
+    }
+
+    fn add_tab(&mut self, tab: PaneTab) {
+        self.active = self.tabs.len();
+        self.tabs.push(tab);
+    }
 }
 
 enum PaneNode {
@@ -125,6 +167,38 @@ impl PaneNode {
             PaneNode::Leaf(_) => None,
             PaneNode::Split { first, second, .. } => {
                 first.pane_mut(id).or_else(|| second.pane_mut(id))
+            }
+            PaneNode::Empty => None,
+        }
+    }
+
+    fn tab_mut(&mut self, id: u64) -> Option<&mut PaneTab> {
+        match self {
+            PaneNode::Leaf(p) => p.tabs.iter_mut().find(|t| t.id == id),
+            PaneNode::Split { first, second, .. } => {
+                first.tab_mut(id).or_else(|| second.tab_mut(id))
+            }
+            PaneNode::Empty => None,
+        }
+    }
+
+    /// Remove a tab from whichever pane owns it. Returns the pane id and
+    /// whether the pane is now empty.
+    fn remove_tab(&mut self, id: u64) -> Option<(u64, bool)> {
+        match self {
+            PaneNode::Leaf(p) => {
+                let pos = p.tabs.iter().position(|t| t.id == id)?;
+                p.tabs.remove(pos);
+                if p.active > pos {
+                    p.active -= 1;
+                }
+                if p.active >= p.tabs.len() {
+                    p.active = p.tabs.len().saturating_sub(1);
+                }
+                Some((p.id, p.tabs.is_empty()))
+            }
+            PaneNode::Split { first, second, .. } => {
+                first.remove_tab(id).or_else(|| second.remove_tab(id))
             }
             PaneNode::Empty => None,
         }
@@ -188,67 +262,6 @@ fn remove_node(node: PaneNode, target: u64) -> Option<PaneNode> {
             }),
         },
         PaneNode::Empty => None,
-    }
-}
-
-struct Tab {
-    root: PaneNode,
-    focused: u64,
-}
-
-impl Tab {
-    fn new(pane: Pane) -> Self {
-        Self {
-            focused: pane.id,
-            root: PaneNode::Leaf(Box::new(pane)),
-        }
-    }
-
-    fn focused_pane(&self) -> &Pane {
-        self.root
-            .pane(self.focused)
-            .unwrap_or_else(|| self.root.first_pane())
-    }
-
-    fn focused_mut(&mut self) -> &mut Pane {
-        if self.root.pane(self.focused).is_none() {
-            self.focused = self.root.first_pane().id;
-        }
-        self.root.pane_mut(self.focused).expect("focused pane")
-    }
-
-    fn title(&self) -> String {
-        self.focused_pane().session.title.clone()
-    }
-
-    /// Split the pane, placing the new shell to the right (columns) or at
-    /// the bottom (rows), and focus it.
-    fn split(&mut self, dir: SplitDir, new: Pane) -> bool {
-        let id = new.id;
-        let mut slot = Some(new);
-        if split_node(&mut self.root, self.focused, dir, &mut slot) {
-            self.focused = id;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn remove_pane(&mut self, id: u64) -> bool {
-        if self.root.pane(id).is_none() {
-            return false;
-        }
-        let old = std::mem::replace(&mut self.root, PaneNode::Empty);
-        match remove_node(old, id) {
-            Some(root) => {
-                self.root = root;
-                if self.focused == id {
-                    self.focused = self.root.first_pane().id;
-                }
-                true
-            }
-            None => false,
-        }
     }
 }
 
@@ -321,8 +334,8 @@ struct Lumen {
     font: FontSet,
     theme: Theme,
     light_theme: bool,
-    tabs: Vec<Tab>,
-    active: usize,
+    root: PaneNode,
+    focused_pane: u64,
     next_id: u64,
     scale: f32,
     font_pt: f32,
@@ -333,13 +346,12 @@ struct Lumen {
     post: PostParams,
     hud: Option<(String, Instant)>,
     mouse: PhysicalPosition<f64>,
-    pane_tab_hover: Option<u64>,
-    pane_close_hover: Option<u64>,
+    chip_hover: Option<(u64, usize)>,
+    chip_close_hover: Option<(u64, usize)>,
     pane_icon_hover: Option<(u64, Icon)>,
     selection: Option<Selection>,
     press_cell: Option<(u16, u16)>,
-    sel_tab: usize,
-    sel_pane: u64,
+    sel_session: u64,
     scrollbar: Option<ScrollbarGeom>,
     scrollbar_hover: bool,
     scrollbar_needed: bool,
@@ -380,8 +392,8 @@ impl Lumen {
             font: FontSet::new(2.0),
             theme: Theme::default(),
             light_theme: false,
-            tabs: Vec::new(),
-            active: 0,
+            root: PaneNode::Empty,
+            focused_pane: 0,
             next_id: 1,
             scale: 1.0,
             font_pt: 16.0,
@@ -392,13 +404,12 @@ impl Lumen {
             post: PostParams::default(),
             hud: None,
             mouse: PhysicalPosition::new(0.0, 0.0),
-            pane_tab_hover: None,
-            pane_close_hover: None,
+            chip_hover: None,
+            chip_close_hover: None,
             pane_icon_hover: None,
             selection: None,
             press_cell: None,
-            sel_tab: 0,
-            sel_pane: 0,
+            sel_session: 0,
             scrollbar: None,
             scrollbar_hover: false,
             scrollbar_needed: false,
@@ -454,44 +465,45 @@ impl Lumen {
         let center_x = left_w;
         let center_w = (w - left_w - right_w).max(200.0 * s);
 
-        // The terminal area (headers included) is divided by each tab's
-        // split tree; every pane draws its own tab row at the top.
+        // Every pane owns its own tab row, so the split tree covers the whole
+        // area below the global breadcrumb row.
         let area = [
             center_x,
             breadcrumb_h,
             center_w,
             (h - breadcrumb_h).max(1.0),
         ];
+        let metrics = PaneMetrics {
+            s,
+            cell_w: self.font.cell_w,
+            cell_h: self.font.cell_h,
+            header_h: TAB_H * s,
+        };
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
-        let mut focus_id = 0;
-        if let Some(tab) = self.tabs.get(self.active) {
-            focus_id = tab.focused;
-            collect_panes(
-                &tab.root,
-                area,
-                s,
-                (self.font.cell_w, self.font.cell_h),
-                tab.focused,
-                &mut panes,
-                &mut dividers,
-            );
-        }
+        collect_panes(
+            &self.root,
+            area,
+            metrics,
+            self.focused_pane,
+            &mut panes,
+            &mut dividers,
+        );
         if panes.is_empty() {
-            panes.push(pane_geom(
-                0,
-                area,
-                s,
-                self.font.cell_w,
-                self.font.cell_h,
-                true,
-            ));
+            panes.push(pane_geom(0, area, metrics, true));
         }
         let focus = panes
             .iter()
             .find(|p| p.focused)
             .copied()
             .unwrap_or(panes[0]);
+        let focus_id = focus.id;
+        let focus_session = self
+            .root
+            .pane(focus_id)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.id)
+            .unwrap_or(0);
         Layout {
             h,
             s,
@@ -508,6 +520,7 @@ impl Lumen {
             cols: focus.cols,
             rows: focus.rows,
             focus_id,
+            focus_session,
             focus_y: focus.y,
             focus_right: focus.right(),
             focus_bottom: focus.cell_y(focus.rows),
@@ -516,7 +529,43 @@ impl Lumen {
         }
     }
 
-    /// Push every pane's grid size to its PTY when the layout changed.
+    fn focused_pane(&self) -> Option<&Pane> {
+        self.root.pane(self.focused_pane).or_else(|| {
+            if matches!(self.root, PaneNode::Empty) {
+                None
+            } else {
+                Some(self.root.first_pane())
+            }
+        })
+    }
+
+    fn focused_pane_mut(&mut self) -> Option<&mut Pane> {
+        if self.root.pane(self.focused_pane).is_none() {
+            if matches!(self.root, PaneNode::Empty) {
+                return None;
+            }
+            self.focused_pane = self.root.first_pane().id;
+        }
+        self.root.pane_mut(self.focused_pane)
+    }
+
+    fn focused_pane_id(&self) -> Option<u64> {
+        self.focused_pane().map(|p| p.id)
+    }
+
+    fn focused_tab(&self) -> Option<&PaneTab> {
+        self.focused_pane().and_then(|p| p.active_tab())
+    }
+
+    fn focused_tab_mut(&mut self) -> Option<&mut PaneTab> {
+        self.focused_pane_mut()?.active_tab_mut()
+    }
+
+    fn focused_session(&self) -> u64 {
+        self.focused_tab().map(|t| t.id).unwrap_or(0)
+    }
+
+    /// Push every pane's grid size to every tab's PTY when it changed.
     fn sync_pane_sizes(&mut self, layout: &Layout) {
         let s = layout.s;
         let area = [
@@ -525,28 +574,31 @@ impl Lumen {
             layout.center_w,
             (layout.h - layout.breadcrumb_h).max(1.0),
         ];
-        let cell_w = self.font.cell_w;
-        let cell_h = self.font.cell_h;
-        for tab in &mut self.tabs {
-            let mut panes = Vec::new();
-            let mut dividers = Vec::new();
-            collect_panes(
-                &tab.root,
-                area,
-                s,
-                (cell_w, cell_h),
-                tab.focused,
-                &mut panes,
-                &mut dividers,
-            );
-            for geom in panes {
-                if let Some(pane) = tab.root.pane_mut(geom.id) {
-                    let cw = geom.cell_w.max(1.0) as u32;
-                    let ch = geom.cell_h.max(1.0) as u32;
-                    let sig = (geom.rows, geom.cols, cw, ch);
-                    if pane.grid != sig {
-                        pane.session.resize(geom.rows, geom.cols, cw, ch);
-                        pane.grid = sig;
+        let metrics = PaneMetrics {
+            s,
+            cell_w: self.font.cell_w,
+            cell_h: self.font.cell_h,
+            header_h: TAB_H * s,
+        };
+        let mut panes = Vec::new();
+        let mut dividers = Vec::new();
+        collect_panes(
+            &self.root,
+            area,
+            metrics,
+            self.focused_pane,
+            &mut panes,
+            &mut dividers,
+        );
+        for geom in panes {
+            let cw = geom.cell_w.max(1.0) as u32;
+            let ch = geom.cell_h.max(1.0) as u32;
+            let sig = (geom.rows, geom.cols, cw, ch);
+            if let Some(pane) = self.root.pane_mut(geom.id) {
+                for tab in &mut pane.tabs {
+                    if tab.grid != sig {
+                        tab.session.resize(geom.rows, geom.cols, cw, ch);
+                        tab.grid = sig;
                     }
                 }
             }
@@ -563,6 +615,7 @@ impl Lumen {
         let _ = el;
     }
 
+    /// Open a new tab inside the focused pane.
     fn new_tab(&mut self, el: &ActiveEventLoop) {
         self.sync_grid(el);
         let layout = self.layout();
@@ -574,14 +627,24 @@ impl Lumen {
         self.next_id += 1;
         match Session::open(id, rows, cols, cw, ch, self.proxy.clone()) {
             Ok(session) => {
-                let pane = Pane {
+                let tab = PaneTab {
                     id,
                     session,
                     grid: (rows, cols, cw, ch),
                 };
-                self.tabs.push(Tab::new(pane));
-                self.active = self.tabs.len() - 1;
+                if let Some(pane) = self.focused_pane_mut() {
+                    pane.add_tab(tab);
+                } else {
+                    let pane = Pane::new(id, tab);
+                    self.root = PaneNode::Leaf(Box::new(pane));
+                    self.focused_pane = id;
+                }
+                self.selection = None;
+                self.press_cell = None;
+                self.sel_session = id;
                 self.sync_title();
+                let layout = self.layout();
+                self.sync_pane_sizes(&layout);
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -592,7 +655,7 @@ impl Lumen {
 
     /// Split `target`, focusing the freshly spawned shell.
     fn split_pane(&mut self, dir: SplitDir, target: u64) {
-        if self.tabs.is_empty() {
+        if self.root.pane(target).is_none() {
             return;
         }
         self.focus_pane(target);
@@ -610,18 +673,20 @@ impl Lumen {
                 return;
             }
         };
-        let pane = Pane {
+        let tab = PaneTab {
             id,
             session,
             grid: (rows, cols, cw, ch),
         };
-        let tab = &mut self.tabs[self.active];
-        if !tab.split(dir, pane) {
+        let pane = Pane::new(id, tab);
+        let mut slot = Some(pane);
+        if !split_node(&mut self.root, target, dir, &mut slot) {
             return;
         }
+        self.focused_pane = id;
         self.selection = None;
         self.press_cell = None;
-        self.sel_pane = id;
+        self.sel_session = id;
         self.sync_title();
         let layout = self.layout();
         self.sync_pane_sizes(&layout);
@@ -641,70 +706,90 @@ impl Lumen {
         el.exit();
     }
 
+    /// Close the active tab of the focused pane.
     fn close_active(&mut self, el: &ActiveEventLoop) {
-        if self.tabs.is_empty() {
+        let Some(pid) = self.focused_pane_id() else {
+            self.request_exit(el);
+            return;
+        };
+        let idx = self
+            .root
+            .pane(pid)
+            .map(|p| p.active.min(p.tabs.len().saturating_sub(1)))
+            .unwrap_or(0);
+        self.close_tab(pid, idx, el);
+    }
+
+    fn close_tab(&mut self, pid: u64, idx: usize, el: &ActiveEventLoop) {
+        let empty = {
+            let Some(pane) = self.root.pane_mut(pid) else {
+                return;
+            };
+            if idx >= pane.tabs.len() {
+                return;
+            }
+            pane.tabs.remove(idx);
+            if pane.active > idx {
+                pane.active -= 1;
+            }
+            if pane.active >= pane.tabs.len() {
+                pane.active = pane.tabs.len().saturating_sub(1);
+            }
+            pane.tabs.is_empty()
+        };
+        if empty {
+            self.remove_pane(pid, el);
             return;
         }
-        let idx = self.active.min(self.tabs.len() - 1);
-        self.tabs.remove(idx);
+        if self.focused_pane == pid {
+            self.sel_session = self.focused_session();
+            self.sync_title();
+        }
         self.selection = None;
         self.press_cell = None;
-        if self.tabs.is_empty() {
-            self.request_exit(el);
-        } else {
-            self.active = idx.min(self.tabs.len() - 1);
-            self.sync_title();
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
+        if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 
-    fn focus_pane(&mut self, id: u64) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            if tab.focused != id {
-                tab.focused = id;
+    fn remove_pane(&mut self, pid: u64, el: &ActiveEventLoop) {
+        let was_focused = self.focused_pane == pid;
+        let old = std::mem::replace(&mut self.root, PaneNode::Empty);
+        match remove_node(old, pid) {
+            Some(root) => {
+                self.root = root;
+                if was_focused || self.root.pane(self.focused_pane).is_none() {
+                    self.focused_pane = self.root.first_pane().id;
+                }
                 self.selection = None;
                 self.press_cell = None;
-                self.sel_pane = id;
                 self.scrollbar = None;
                 self.scrollbar_hover = false;
                 self.scroll_drag = None;
                 self.ime_area = None;
+                self.sel_session = self.focused_session();
                 self.sync_title();
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
             }
+            None => {
+                self.root = PaneNode::Empty;
+                self.request_exit(el);
+            }
         }
     }
 
-    /// Close one pane; closing the last pane closes its tab.
-    fn close_pane(&mut self, el: &ActiveEventLoop, id: u64) {
-        let Some(idx) = self.tabs.iter().position(|t| t.root.pane(id).is_some()) else {
-            return;
-        };
-        if self.tabs[idx].remove_pane(id) {
+    fn focus_pane(&mut self, id: u64) {
+        if self.focused_pane != id && self.root.pane(id).is_some() {
+            self.focused_pane = id;
             self.selection = None;
             self.press_cell = None;
-            self.sel_pane = self.tabs[idx].focused;
-            if idx == self.active {
-                self.sync_title();
-            }
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
-        } else {
-            self.active = idx;
-            self.close_active(el);
-        }
-    }
-
-    fn select_tab(&mut self, idx: usize) {
-        if idx < self.tabs.len() && idx != self.active {
-            self.active = idx;
-            self.selection = None;
-            self.press_cell = None;
+            self.scrollbar = None;
+            self.scrollbar_hover = false;
+            self.scroll_drag = None;
+            self.ime_area = None;
+            self.sel_session = self.focused_session();
             self.sync_title();
             if let Some(w) = &self.window {
                 w.request_redraw();
@@ -712,15 +797,47 @@ impl Lumen {
         }
     }
 
+    fn select_tab(&mut self, idx: usize) {
+        let selected = {
+            let Some(pane) = self.focused_pane_mut() else {
+                return;
+            };
+            if idx >= pane.tabs.len() || idx == pane.active {
+                return;
+            }
+            pane.active = idx;
+            pane.tabs[idx].id
+        };
+        self.sel_session = selected;
+        self.selection = None;
+        self.press_cell = None;
+        self.sync_title();
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        let Some(pane) = self.focused_pane() else {
+            return;
+        };
+        let n = pane.tabs.len();
+        if n == 0 {
+            return;
+        }
+        let next = (pane.active as isize + delta).rem_euclid(n as isize) as usize;
+        self.select_tab(next);
+    }
+
     fn sync_title(&self) {
-        if let (Some(w), Some(tab)) = (&self.window, self.tabs.get(self.active)) {
-            w.set_title(&tab.title());
+        if let (Some(w), Some(pane)) = (&self.window, self.focused_pane()) {
+            w.set_title(&pane.title());
         }
     }
 
     fn reset_scroll(&mut self) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.focused_mut().session.scroll_bottom();
+        if let Some(tab) = self.focused_tab_mut() {
+            tab.session.scroll_bottom();
         }
     }
 
@@ -987,22 +1104,18 @@ impl Lumen {
             // ---- application chords -------------------------------------
             if mods.shift_key() {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if !self.tabs.is_empty() {
-                        let n = self.tabs.len();
-                        if code == KeyCode::BracketRight {
-                            self.select_tab((self.active + 1) % n);
-                            return;
-                        } else if code == KeyCode::BracketLeft {
-                            self.select_tab((self.active + n - 1) % n);
-                            return;
-                        }
+                    if code == KeyCode::BracketRight {
+                        self.cycle_tab(1);
+                        return;
+                    } else if code == KeyCode::BracketLeft {
+                        self.cycle_tab(-1);
+                        return;
                     }
                 }
             }
             if let Some(NamedKey::Tab) = named {
-                if mods.shift_key() && !self.tabs.is_empty() {
-                    let n = self.tabs.len();
-                    self.select_tab((self.active + n - 1) % n);
+                if mods.shift_key() {
+                    self.cycle_tab(-1);
                 }
                 return;
             }
@@ -1031,14 +1144,13 @@ impl Lumen {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
                         if let Ok(text) = cb.get_text() {
                             let bracketed = self
-                                .tabs
-                                .get(self.active)
-                                .map(|t| t.focused_pane().session.bracketed_paste())
+                                .focused_tab()
+                                .map(|t| t.session.bracketed_paste())
                                 .unwrap_or(false);
                             let payload = input::paste_payload(&text, bracketed);
                             self.reset_scroll();
-                            if let Some(tab) = self.tabs.get_mut(self.active) {
-                                tab.focused_mut().session.write(&payload);
+                            if let Some(tab) = self.focused_tab_mut() {
+                                tab.session.write(&payload);
                             }
                         }
                     }
@@ -1046,7 +1158,8 @@ impl Lumen {
                 }
                 Some(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_digit() => {
                     let d = s.as_bytes()[0] - b'0';
-                    if d >= 1 && (d as usize) <= self.tabs.len() {
+                    let n = self.focused_pane().map(|p| p.tabs.len()).unwrap_or(0);
+                    if d >= 1 && (d as usize) <= n {
                         self.select_tab(d as usize - 1);
                     }
                     return;
@@ -1058,15 +1171,14 @@ impl Lumen {
 
         // ---- terminal input ---------------------------------------------
         let app_cursor = self
-            .tabs
-            .get(self.active)
-            .map(|t| t.focused_pane().session.app_cursor())
+            .focused_tab()
+            .map(|t| t.session.app_cursor())
             .unwrap_or(false);
         if let Some(bytes) = input::encode(event, mods, app_cursor) {
             self.selection = None;
             self.reset_scroll();
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.focused_mut().session.write(&bytes);
+            if let Some(tab) = self.focused_tab_mut() {
+                tab.session.write(&bytes);
             }
         }
     }
@@ -1276,9 +1388,14 @@ impl Lumen {
             let item_px = (13.0 * s).round();
             let sub_px = (11.0 * s).round();
             let mut item_y = layout.breadcrumb_h + 8.0 * s;
-            for (i, tab) in self.tabs.iter().enumerate() {
+            let pane_labels: Vec<String> = self
+                .focused_pane()
+                .map(|p| p.tabs.iter().map(|t| t.title()).collect())
+                .unwrap_or_default();
+            let pane_active = self.focused_pane().map(|p| p.active).unwrap_or(0);
+            for (i, title) in pane_labels.iter().enumerate() {
                 let item_w = (layout.left_w - item_margin * 2.0).max(1.0);
-                let active = i == self.active;
+                let active = i == pane_active;
                 let hovered = i == self.sidebar_hover;
                 if active || hovered {
                     let bg = if active {
@@ -1293,7 +1410,7 @@ impl Lumen {
                 } else {
                     self.theme.sidebar_text
                 };
-                let mut label = tab.title();
+                let mut label = title.clone();
                 while label.chars().count() > 1
                     && self.font.text_width(&label, item_px) > item_w - 22.0 * s
                 {
@@ -1365,83 +1482,132 @@ impl Lumen {
             );
         }
 
-        // ---- per-pane tab rows ----------------------------------------
-        // Every split pane owns a tab row: its session chip on the left and
-        // the three pane actions on the right.
+        // ---- pane tab rows --------------------------------------------
         let tab_px = (16.0 * s).round();
         let tab_row_h = TAB_H * s;
-        let active = self.active;
         for geom in &layout.panes {
-            let title = self
-                .tabs
-                .get(active)
-                .and_then(|t| t.root.pane(geom.id))
-                .map(|p| p.session.title.clone())
-                .unwrap_or_default();
-            let tab_w = (self.font.text_width(&title, tab_px) + 40.0 * s).max(96.0 * s);
-            let chip = [geom.x, geom.y, tab_w, tab_row_h];
+            let Some(pane) = self.root.pane(geom.id) else {
+                continue;
+            };
             let focused = geom.id == layout.focus_id;
-            if self.pane_tab_hover == Some(geom.id) && !focused {
-                rects.push(solid(chip, self.theme.tab_hover));
+            // The classic strip surface sits behind every pane's chips.
+            rects.push(solid(
+                [geom.x, geom.y, geom.w, tab_row_h],
+                self.theme.sidebar_bg,
+            ));
+
+            let icons_start =
+                geom.x + geom.w - 8.0 * s - (ICON_BTN * s) * 3.0 - (ICON_GAP * s) * 2.0;
+            let mut chips: Vec<(usize, f32, f32, String, bool)> = Vec::new();
+            let mut x = geom.x;
+            for (i, tab) in pane.tabs.iter().enumerate() {
+                let title = tab.title();
+                let label_w = self.font.text_width(&title, tab_px);
+                let tab_w = (label_w + 40.0 * s).max(96.0 * s);
+                if i > 0 && x + tab_w > icons_start {
+                    break;
+                }
+                let active = i == pane.active;
+                chips.push((i, x, tab_w, title, active));
+                if !active && self.chip_hover == Some((geom.id, i)) {
+                    rects.push(solid([x, geom.y, tab_w, tab_row_h], self.theme.tab_hover));
+                }
+                x += tab_w;
             }
-            // Hairline under every pane's tab row, focused or not.
+
+            // Bottom hairline. The active chip paints over it afterwards so
+            // the active tab stays connected to the terminal, as in the
+            // original strip.
             rects.push(solid(
                 [geom.x, geom.y + tab_row_h - s, geom.w, s],
                 self.theme.tabbar_line,
             ));
-            if focused {
-                // Blue rule over the focused pane's chip.
-                rects.push(solid(
-                    [geom.x, geom.y, tab_w, (1.5 * s).max(1.0)],
-                    self.theme.folder_icon,
-                ));
-            }
-            let color = self.theme.tab_text;
-            if let Some(g) = self.font.icon(Icon::Terminal.ch(), (15.0 * s).round()) {
-                if g.w > 0.0 {
-                    texts.push(TextInstance {
-                        rect: [
-                            (geom.x + 8.0 * s).round(),
-                            (geom.y + (tab_row_h - g.h) * 0.5).round(),
-                            g.w,
-                            g.h,
-                        ],
-                        uv: g.uv,
-                        color,
-                    });
+            for (_, cx, cw, _, active) in &chips {
+                if *active {
+                    let bg = if focused {
+                        self.theme.window_bg
+                    } else {
+                        self.theme.pane_inactive_bg
+                    };
+                    rects.push(solid([*cx, geom.y, *cw, tab_row_h], bg));
+                    if focused {
+                        rects.push(solid(
+                            [*cx, geom.y, *cw, (1.5 * s).max(1.0)],
+                            self.theme.folder_icon,
+                        ));
+                    }
                 }
             }
-            let tx = geom.x + 30.0 * s;
-            let base = geom.y
-                + (tab_row_h + self.font.ui_ascent_at(tab_px) - self.font.ui_descent_at(tab_px))
-                    * 0.5;
-            push_text(
-                &mut self.font,
-                &mut texts,
-                0,
-                &title,
-                tx.round(),
-                base.round(),
-                tab_px,
-                color,
-            );
-            // close affordance
-            let cx = geom.x + tab_w - 16.0 * s;
-            let cy = geom.y + tab_row_h * 0.5;
-            let glyph_px = (15.0 * s).round();
-            if let Some(g) = self.font.glyph(0, '✕', glyph_px) {
-                if g.w > 0.0 {
-                    texts.push(TextInstance {
-                        rect: [(cx - g.w * 0.5).round(), (cy - g.h * 0.5).round(), g.w, g.h],
-                        uv: g.uv,
-                        color: if self.pane_close_hover == Some(geom.id) {
-                            [1.0, 1.0, 1.0, 1.0]
-                        } else {
-                            color
-                        },
-                    });
+
+            // Vertical separators on every chip edge. The trailing edge is
+            // only drawn when there are multiple tabs, closing the strip
+            // before the empty area.
+            let multi = pane.tabs.len() > 1;
+            for (idx, (_, cx, cw, _, _)) in chips.iter().enumerate() {
+                let right = *cx + *cw;
+                let trailing = idx + 1 == chips.len();
+                if right < icons_start && (!trailing || multi) {
+                    rects.push(solid(
+                        [right - 0.5 * s, geom.y, s, tab_row_h],
+                        self.theme.tabbar_line,
+                    ));
                 }
             }
+
+            for (i, cx, cw, title, _) in &chips {
+                let color = self.theme.tab_text;
+                if let Some(g) = self.font.icon(Icon::Terminal.ch(), (15.0 * s).round()) {
+                    if g.w > 0.0 {
+                        texts.push(TextInstance {
+                            rect: [
+                                (*cx + 8.0 * s).round(),
+                                (geom.y + (tab_row_h - g.h) * 0.5).round(),
+                                g.w,
+                                g.h,
+                            ],
+                            uv: g.uv,
+                            color,
+                        });
+                    }
+                }
+                let tx = *cx + 30.0 * s;
+                let base = geom.y
+                    + (tab_row_h + self.font.ui_ascent_at(tab_px)
+                        - self.font.ui_descent_at(tab_px))
+                        * 0.5;
+                push_text(
+                    &mut self.font,
+                    &mut texts,
+                    0,
+                    title,
+                    tx.round(),
+                    base.round(),
+                    tab_px,
+                    color,
+                );
+                let close_cx = *cx + *cw - 16.0 * s;
+                let cy = geom.y + tab_row_h * 0.5;
+                let glyph_px = (15.0 * s).round();
+                if let Some(g) = self.font.glyph(0, '✕', glyph_px) {
+                    if g.w > 0.0 {
+                        texts.push(TextInstance {
+                            rect: [
+                                (close_cx - g.w * 0.5).round(),
+                                (cy - g.h * 0.5).round(),
+                                g.w,
+                                g.h,
+                            ],
+                            uv: g.uv,
+                            color: if self.chip_close_hover == Some((geom.id, *i)) {
+                                [1.0, 1.0, 1.0, 1.0]
+                            } else {
+                                color
+                            },
+                        });
+                    }
+                }
+            }
+
             for (icon, r) in self.pane_center_icons(geom, s) {
                 if self.pane_icon_hover == Some((geom.id, icon)) {
                     rects.push(round(r, self.theme.sidebar_item_hover, 6.0 * s));
@@ -1461,7 +1627,7 @@ impl Lumen {
         self.scrollbar_needed = false;
         let sel_range = self
             .selection
-            .filter(|_| self.sel_tab == self.active && self.sel_pane == layout.focus_id)
+            .filter(|_| self.sel_session == layout.focus_session)
             .map(|s| {
                 if s.start <= s.end {
                     (s.start, s.end)
@@ -1469,15 +1635,14 @@ impl Lumen {
                     (s.end, s.start)
                 }
             });
-        let active = self.active;
         for geom in &layout.panes {
-            let Some(tab) = self.tabs.get_mut(active) else {
-                break;
-            };
-            let Some(pane) = tab.root.pane_mut(geom.id) else {
+            let Some(pane) = self.root.pane_mut(geom.id) else {
                 continue;
             };
-            let snap = pane.session.terminal.snapshot();
+            let Some(ptab) = pane.active_tab_mut() else {
+                continue;
+            };
+            let snap = ptab.session.terminal.snapshot();
             let rows = snap.rows.min(geom.rows);
             let cols = snap.cols.min(geom.cols);
             let pane_ascent = self.font.ascent_at(self.font.px);
@@ -1823,9 +1988,9 @@ impl Lumen {
             }
         }
 
-        // Per-pane tab rows: chip, close button and the three actions.
-        let mut pane_tab_hover = None;
-        let mut pane_close_hover = None;
+        // Chips and actions of every pane's own tab row.
+        let mut chip_hover = None;
+        let mut chip_close_hover = None;
         let mut pane_icon_hover = None;
         let s = layout.s;
         let tab_row_h = TAB_H * s;
@@ -1834,18 +1999,26 @@ impl Lumen {
             if my < geom.y || my > geom.y + tab_row_h || mx < geom.x || mx > geom.x + geom.w {
                 continue;
             }
-            let title = self
-                .tabs
-                .get(self.active)
-                .and_then(|t| t.root.pane(geom.id))
-                .map(|p| p.session.title.clone())
-                .unwrap_or_default();
-            let tab_w = (self.font.text_width(&title, tab_px) + 40.0 * s).max(96.0 * s);
-            let close_cx = geom.x + tab_w - 16.0 * s;
-            if (mx - close_cx).abs() <= 9.0 * s {
-                pane_close_hover = Some(geom.id);
-            } else if mx <= geom.x + tab_w {
-                pane_tab_hover = Some(geom.id);
+            if let Some(pane) = self.root.pane(geom.id) {
+                let icons_start =
+                    geom.x + geom.w - 8.0 * s - (ICON_BTN * s) * 3.0 - (ICON_GAP * s) * 2.0;
+                let mut x = geom.x;
+                for (i, tab) in pane.tabs.iter().enumerate() {
+                    let title = tab.title();
+                    let tab_w = (self.font.text_width(&title, tab_px) + 40.0 * s).max(96.0 * s);
+                    if i > 0 && x + tab_w > icons_start {
+                        break;
+                    }
+                    if mx >= x && mx <= x + tab_w {
+                        let close_cx = x + tab_w - 16.0 * s;
+                        if (mx - close_cx).abs() <= 9.0 * s {
+                            chip_close_hover = Some((geom.id, i));
+                        } else {
+                            chip_hover = Some((geom.id, i));
+                        }
+                    }
+                    x += tab_w;
+                }
             }
             for (icon, r) in self.pane_center_icons(geom, s) {
                 if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
@@ -1857,6 +2030,7 @@ impl Lumen {
         let item_h = 52.0 * s;
         let item_gap = 6.0 * s;
         let item_margin = 8.0 * s;
+        let tab_count = self.focused_pane().map(|p| p.tabs.len()).unwrap_or(0);
         let mut sidebar_hover = usize::MAX;
         if layout.left_w > 0.0 && mx >= item_margin && mx <= layout.left_w - item_margin {
             let top = layout.breadcrumb_h + 8.0 * s;
@@ -1864,22 +2038,22 @@ impl Lumen {
                 let slot = item_h + item_gap;
                 let idx = ((my - top) / slot).floor() as i64;
                 let y0 = top + idx as f32 * slot;
-                if idx >= 0 && my <= y0 + item_h && (idx as usize) < self.tabs.len() {
+                if idx >= 0 && my <= y0 + item_h && (idx as usize) < tab_count {
                     sidebar_hover = idx as usize;
                 }
             }
         }
         if icon_hover != self.icon_hover
             || right_hover != self.right_hover
-            || pane_tab_hover != self.pane_tab_hover
-            || pane_close_hover != self.pane_close_hover
+            || chip_hover != self.chip_hover
+            || chip_close_hover != self.chip_close_hover
             || pane_icon_hover != self.pane_icon_hover
             || sidebar_hover != self.sidebar_hover
         {
             self.icon_hover = icon_hover;
             self.right_hover = right_hover;
-            self.pane_tab_hover = pane_tab_hover;
-            self.pane_close_hover = pane_close_hover;
+            self.chip_hover = chip_hover;
+            self.chip_close_hover = chip_close_hover;
             self.pane_icon_hover = pane_icon_hover;
             self.sidebar_hover = sidebar_hover;
             if let Some(w) = &self.window {
@@ -1999,8 +2173,8 @@ impl Lumen {
         let travel = (g.track_h - g.thumb_h).max(1.0);
         let top = (y - g.track_y - grab).clamp(0.0, travel);
         let row = (top / travel * max_offset).round() as u64;
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.focused_mut().session.scroll_to(row);
+        if let Some(tab) = self.focused_tab_mut() {
+            tab.session.scroll_to(row);
         }
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -2008,9 +2182,6 @@ impl Lumen {
     }
 
     fn cell_at(&self, layout: &Layout, x: f32, y: f32) -> Option<(u16, u16)> {
-        if self.tabs.is_empty() {
-            return None;
-        }
         if x < layout.pad_l || y < layout.focus_y + layout.pad_t {
             return None;
         }
@@ -2030,55 +2201,56 @@ impl Lumen {
     /// (OSC 133), never while a full-screen program or mouse-tracking app owns
     /// the screen, and it moves with arrow keys so the shell decides the edit.
     fn try_click_move(&mut self, cell: (u16, u16)) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        let pane = tab.focused_mut();
-        let input_start = pane.session.terminal.input_start();
-        let (left, count) = {
-            let snap = pane.session.terminal.snapshot();
-            if !snap.cursor_at_prompt || snap.mouse_tracking || !snap.scroll.active {
-                return;
-            }
-            let Some((ccol, crow)) = snap.cursor else {
+        let (left, count, app_cursor) = {
+            let Some(tab) = self.focused_tab_mut() else {
                 return;
             };
-            let cursor = (crow, ccol);
+            let input_start = tab.session.terminal.input_start();
+            let (left, count) = {
+                let snap = tab.session.terminal.snapshot();
+                if !snap.cursor_at_prompt || snap.mouse_tracking || !snap.scroll.active {
+                    return;
+                }
+                let Some((ccol, crow)) = snap.cursor else {
+                    return;
+                };
+                let cursor = (crow, ccol);
 
-            // The input line may soft-wrap across several screen rows using
-            // the cell (row, col) where the shell reported input start.
-            let target = match input_start {
-                // A start row below the cursor means the recorded origin is
-                // stale (resize/scroll), so only same-row moves are safe.
-                Some((scol, srow)) if srow <= crow => {
-                    if cell.0 < srow || (cell.0 == srow && cell.1 < scol) {
-                        (srow, scol)
-                    } else {
+                // The input line may soft-wrap across several screen rows using
+                // the cell (row, col) where the shell reported input start.
+                let target = match input_start {
+                    // A start row below the cursor means the recorded origin is
+                    // stale (resize/scroll), so only same-row moves are safe.
+                    Some((scol, srow)) if srow <= crow => {
+                        if cell.0 < srow || (cell.0 == srow && cell.1 < scol) {
+                            (srow, scol)
+                        } else {
+                            cell
+                        }
+                    }
+                    // Without a usable semantic prompt origin only same-row
+                    // moves are safe.
+                    _ => {
+                        if cell.0 != crow {
+                            return;
+                        }
                         cell
                     }
+                };
+                if target == cursor {
+                    return;
                 }
-                // Without a usable semantic prompt origin only same-row moves
-                // are safe.
-                _ => {
-                    if cell.0 != crow {
-                        return;
-                    }
-                    cell
+                if target < cursor {
+                    (true, count_input_cells(snap, target, cursor, false))
+                } else {
+                    (false, count_input_cells(snap, cursor, target, true))
                 }
             };
-            if target == cursor {
+            if count == 0 {
                 return;
             }
-            if target < cursor {
-                (true, count_input_cells(snap, target, cursor, false))
-            } else {
-                (false, count_input_cells(snap, cursor, target, true))
-            }
+            (left, count, tab.session.app_cursor())
         };
-        if count == 0 {
-            return;
-        }
-        let app_cursor = pane.session.app_cursor();
         let seq: &[u8] = match (left, app_cursor) {
             (true, true) => b"\x1bOD",
             (true, false) => b"\x1b[D",
@@ -2095,7 +2267,9 @@ impl Lumen {
         self.click_move_until = Some(Instant::now() + Duration::from_millis(400));
         self.pty_redraw_deadline = None;
         self.pty_redraw_cap = None;
-        pane.session.write(&bytes);
+        if let Some(tab) = self.focused_tab_mut() {
+            tab.session.write(&bytes);
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -2105,7 +2279,7 @@ impl Lumen {
         let Some(sel) = self.selection else {
             return;
         };
-        if self.sel_tab != self.active || self.tabs.is_empty() {
+        if self.sel_session == 0 {
             return;
         }
         let (a, b) = if sel.start <= sel.end {
@@ -2113,11 +2287,11 @@ impl Lumen {
         } else {
             (sel.end, sel.start)
         };
-        let Some(pane) = self.tabs[self.active].root.pane_mut(self.sel_pane) else {
+        let Some(ptab) = self.root.tab_mut(self.sel_session) else {
             return;
         };
         let text = {
-            let snap = pane.session.terminal.snapshot();
+            let snap = ptab.session.terminal.snapshot();
             let cols = snap.cols;
             let rows = snap.rows;
             let mut out = String::new();
@@ -2241,7 +2415,8 @@ impl Lumen {
                 let y0 = top + idx as f32 * slot;
                 if idx >= 0 && my <= y0 + item_h {
                     let idx = idx as usize;
-                    if idx < self.tabs.len() {
+                    let n = self.focused_pane().map(|p| p.tabs.len()).unwrap_or(0);
+                    if idx < n {
                         self.select_tab(idx);
                     }
                 }
@@ -2252,7 +2427,7 @@ impl Lumen {
             return;
         }
 
-        // ---- per-pane tab rows -----------------------------------------
+        // ---- pane tab rows --------------------------------------------
         let tab_row_h = TAB_H * layout.s;
         if let Some(geom) = layout
             .panes
@@ -2261,20 +2436,6 @@ impl Lumen {
             .copied()
         {
             self.focus_pane(geom.id);
-            let title = self
-                .tabs
-                .get(self.active)
-                .and_then(|t| t.root.pane(geom.id))
-                .map(|p| p.session.title.clone())
-                .unwrap_or_default();
-            let tab_px = (16.0 * layout.s).round();
-            let tab_w =
-                (self.font.text_width(&title, tab_px) + 40.0 * layout.s).max(96.0 * layout.s);
-            let close_cx = geom.x + tab_w - 16.0 * layout.s;
-            if (mx - close_cx).abs() <= 9.0 * layout.s {
-                self.close_pane(el, geom.id);
-                return;
-            }
             for (icon, r) in self.pane_center_icons(&geom, layout.s) {
                 if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
                     match icon {
@@ -2286,24 +2447,52 @@ impl Lumen {
                     return;
                 }
             }
-            if mx <= geom.x + tab_w {
-                return;
+            let tab_px = (16.0 * layout.s).round();
+            let icons_start = geom.x + geom.w
+                - 8.0 * layout.s
+                - (ICON_BTN * layout.s) * 3.0
+                - (ICON_GAP * layout.s) * 2.0;
+            let mut action: Option<(u8, usize)> = None;
+            if let Some(pane) = self.root.pane(geom.id) {
+                let mut x = geom.x;
+                for (i, tab) in pane.tabs.iter().enumerate() {
+                    let width = (self.font.text_width(&tab.title(), tab_px) + 40.0 * layout.s)
+                        .max(96.0 * layout.s);
+                    if i > 0 && x + width > icons_start {
+                        break;
+                    }
+                    if mx >= x && mx <= x + width {
+                        let close_cx = x + width - 16.0 * layout.s;
+                        if (mx - close_cx).abs() <= 9.0 * layout.s {
+                            action = Some((1, i));
+                        } else {
+                            action = Some((0, i));
+                        }
+                        break;
+                    }
+                    x += width;
+                }
             }
-            // Double-clicking the empty part of a pane header opens a tab.
-            let now = Instant::now();
-            let double = self.last_tab_click.is_some_and(|(t, (x0, y0))| {
-                now.duration_since(t) < Duration::from_millis(400)
-                    && (mx - x0).abs() < 20.0
-                    && (my - y0).abs() < 20.0
-            });
-            self.last_tab_click = Some((now, (mx, my)));
-            if double {
-                self.last_tab_click = None;
-                self.new_tab(el);
+            match action {
+                Some((1, i)) => self.close_tab(geom.id, i, el),
+                Some((0, i)) => self.select_tab(i),
+                _ => {
+                    // Double-clicking empty strip space opens a tab here.
+                    let now = Instant::now();
+                    let double = self.last_tab_click.is_some_and(|(t, (x0, y0))| {
+                        now.duration_since(t) < Duration::from_millis(400)
+                            && (mx - x0).abs() < 20.0
+                            && (my - y0).abs() < 20.0
+                    });
+                    self.last_tab_click = Some((now, (mx, my)));
+                    if double {
+                        self.last_tab_click = None;
+                        self.new_tab(el);
+                    }
+                }
             }
             return;
         }
-
         if let Some(geom) = layout
             .panes
             .iter()
@@ -2319,8 +2508,7 @@ impl Lumen {
             // flash the selection highlight.
             self.selection = None;
             self.press_cell = Some(cell);
-            self.sel_tab = self.active;
-            self.sel_pane = layout.focus_id;
+            self.sel_session = layout.focus_session;
         } else {
             self.selection = None;
             self.press_cell = None;
@@ -2346,8 +2534,8 @@ impl Lumen {
             return;
         }
         self.selection = None;
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.focused_mut().session.scroll_lines(step);
+        if let Some(tab) = self.focused_tab_mut() {
+            tab.session.scroll_lines(step);
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -2372,6 +2560,8 @@ struct Layout {
     rows: u16,
     /// Pane that receives keyboard input and draws cursor/selection.
     focus_id: u64,
+    /// Active tab of the focused pane.
+    focus_session: u64,
     focus_y: f32,
     focus_right: f32,
     focus_bottom: f32,
@@ -2379,29 +2569,31 @@ struct Layout {
     dividers: Vec<[f32; 4]>,
 }
 
-/// Metrics for one pane's cell grid inside `rect` (absolute window pixels).
-fn pane_geom(
-    id: u64,
-    rect: [f32; 4],
+#[derive(Clone, Copy)]
+struct PaneMetrics {
     s: f32,
-    font_cell_w: f32,
-    font_cell_h: f32,
-    focused: bool,
-) -> PaneGeom {
+    cell_w: f32,
+    cell_h: f32,
+    /// Height of the pane's own tab row (0 when it uses the global strip).
+    header_h: f32,
+}
+
+/// Metrics for one pane's cell grid inside `rect` (absolute window pixels).
+fn pane_geom(id: u64, rect: [f32; 4], m: PaneMetrics, focused: bool) -> PaneGeom {
+    let s = m.s;
     let pad_l = 8.0 * s;
     let pad_r = (SCROLLBAR_W_MAX + 2.0) * s;
-    // Each pane reserves its own 26pt tab row above the grid.
-    let pad_t = TAB_H * s + 6.0 * s;
+    let pad_t = m.header_h + 6.0 * s;
     let pad_b = 6.0 * s;
 
     // Fit an integer number of cells inside the fixed insets, then stretch
     // the cell pitch so the margins stay exact.
     let avail_w = (rect[2] - pad_l - pad_r).max(1.0);
-    let cols = ((avail_w / font_cell_w).floor() as i64).max(4) as u16;
+    let cols = ((avail_w / m.cell_w).floor() as i64).max(4) as u16;
     let cell_w = avail_w / cols as f32;
 
     let avail_h = (rect[3] - pad_t - pad_b).max(1.0);
-    let rows = ((avail_h / font_cell_h).floor() as i64).max(2) as u16;
+    let rows = ((avail_h / m.cell_h).floor() as i64).max(2) as u16;
     let cell_h = avail_h / rows as f32;
 
     PaneGeom {
@@ -2423,20 +2615,20 @@ fn pane_geom(
 fn collect_panes(
     node: &PaneNode,
     rect: [f32; 4],
-    s: f32,
-    cell: (f32, f32),
+    m: PaneMetrics,
     focused: u64,
     panes: &mut Vec<PaneGeom>,
     dividers: &mut Vec<[f32; 4]>,
 ) {
     match node {
-        PaneNode::Leaf(p) => panes.push(pane_geom(p.id, rect, s, cell.0, cell.1, p.id == focused)),
+        PaneNode::Leaf(p) => panes.push(pane_geom(p.id, rect, m, p.id == focused)),
         PaneNode::Split {
             dir,
             ratio,
             first,
             second,
         } => {
+            let s = m.s;
             let gap = (PANE_GAP * s).max(1.0);
             let (a, b, divider) = match dir {
                 SplitDir::Columns => {
@@ -2461,8 +2653,8 @@ fn collect_panes(
                 }
             };
             dividers.push(divider);
-            collect_panes(first, a, s, cell, focused, panes, dividers);
-            collect_panes(second, b, s, cell, focused, panes, dividers);
+            collect_panes(first, a, m, focused, panes, dividers);
+            collect_panes(second, b, m, focused, panes, dividers);
         }
         PaneNode::Empty => {}
     }
@@ -2757,8 +2949,8 @@ impl ApplicationHandler<Msg> for Lumen {
                         self.wake_cursor();
                         self.selection = None;
                         self.reset_scroll();
-                        if let Some(tab) = self.tabs.get_mut(self.active) {
-                            tab.focused_mut().session.write(text.as_bytes());
+                        if let Some(tab) = self.focused_tab_mut() {
+                            tab.session.write(text.as_bytes());
                         }
                     }
                 }
@@ -2788,11 +2980,8 @@ impl ApplicationHandler<Msg> for Lumen {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Msg) {
         match event {
             Msg::Data(id, bytes) => {
-                for tab in &mut self.tabs {
-                    if let Some(pane) = tab.root.pane_mut(id) {
-                        pane.session.process(&bytes);
-                        break;
-                    }
+                if let Some(tab) = self.root.tab_mut(id) {
+                    tab.session.process(&bytes);
                 }
                 // Shell line editors may redraw a wrapped command using
                 // several short PTY writes. Debounce on the last write so the
@@ -2811,39 +3000,20 @@ impl ApplicationHandler<Msg> for Lumen {
                 }
             }
             Msg::Exited(id) => {
-                // A pane's shell exited: drop that pane, or its tab when it
-                // was the last one.
-                let mut close_tab = None;
-                let mut found = false;
-                for (idx, tab) in self.tabs.iter_mut().enumerate() {
-                    if tab.root.pane(id).is_some() {
-                        found = true;
-                        if !tab.remove_pane(id) {
-                            close_tab = Some(idx);
-                        }
-                        break;
-                    }
-                }
-                if found {
-                    if self.sel_pane == id {
+                // A tab's shell exited: drop that tab, or its pane when it was
+                // the last tab in the pane.
+                if let Some((pid, empty)) = self.root.remove_tab(id) {
+                    if self.sel_session == id {
                         self.selection = None;
                         self.press_cell = None;
                     }
-                    if let Some(idx) = close_tab {
-                        self.tabs.remove(idx);
-                        self.selection = None;
-                        self.press_cell = None;
-                        if idx < self.active {
-                            self.active -= 1;
-                        } else {
-                            self.active = idx.min(self.tabs.len().saturating_sub(1));
-                        }
-                    }
-                    if self.tabs.is_empty() {
-                        self.request_exit(event_loop);
+                    if empty {
+                        self.remove_pane(pid, event_loop);
                     } else {
-                        self.active = self.active.min(self.tabs.len() - 1);
-                        self.sync_title();
+                        if self.focused_pane == pid {
+                            self.sel_session = self.focused_session();
+                            self.sync_title();
+                        }
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }
