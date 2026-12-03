@@ -34,6 +34,8 @@ const ICON_BTN: f32 = 22.0;
 const SCROLLBAR_W: f32 = 7.0;
 const SCROLLBAR_W_MAX: f32 = 12.0;
 const ICON_GAP: f32 = 2.0;
+/// Right margin of the three pane-action icons inside a pane's tab row.
+const PANE_ICON_MARGIN: f32 = 4.0;
 
 pub enum Msg {
     Data(u64, Vec<u8>),
@@ -109,6 +111,8 @@ struct Pane {
     id: u64,
     tabs: Vec<PaneTab>,
     active: usize,
+    /// Horizontal scroll offset of the pane's tab strip, in pixels.
+    scroll: f32,
 }
 
 impl Pane {
@@ -117,6 +121,7 @@ impl Pane {
             id,
             tabs: vec![tab],
             active: 0,
+            scroll: 0.0,
         }
     }
 
@@ -131,7 +136,9 @@ impl Pane {
     }
 
     fn title(&self) -> String {
-        self.active_tab().map(|t| t.title()).unwrap_or_default()
+        self.active_tab()
+            .map(|t| format!("{}: {}", self.active + 1, t.title()))
+            .unwrap_or_default()
     }
 
     fn add_tab(&mut self, tab: PaneTab) {
@@ -565,6 +572,75 @@ impl Lumen {
         self.focused_tab().map(|t| t.id).unwrap_or(0)
     }
 
+    /// `(index, title, width)` for every tab in a pane's strip.
+    fn pane_chip_widths(&mut self, pid: u64, s: f32) -> Vec<(usize, String, f32)> {
+        let tab_px = (16.0 * s).round();
+        let Some(pane) = self.root.pane(pid) else {
+            return Vec::new();
+        };
+        pane.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let title = format!("{}: {}", i + 1, tab.title());
+                let w = (self.font.text_width(&title, tab_px) + 40.0 * s).max(96.0 * s);
+                (i, title, w)
+            })
+            .collect()
+    }
+
+    /// Chips of a pane that fit fully inside its visible strip, honouring the
+    /// pane's horizontal scroll offset.
+    fn visible_chips(&mut self, geom: &PaneGeom, s: f32) -> Vec<(usize, String, f32, f32)> {
+        let widths = self.pane_chip_widths(geom.id, s);
+        let chips_end = pane_chips_end(geom, s);
+        let avail = (chips_end - geom.x).max(1.0);
+        let total: f32 = widths.iter().map(|(_, _, w)| *w).sum();
+        let max_scroll = (total - avail).max(0.0);
+        let scroll = {
+            let Some(pane) = self.root.pane_mut(geom.id) else {
+                return Vec::new();
+            };
+            pane.scroll = pane.scroll.clamp(0.0, max_scroll);
+            pane.scroll
+        };
+        let mut x = geom.x - scroll;
+        let mut out = Vec::new();
+        for (i, title, w) in widths {
+            if x + w > geom.x && x < chips_end {
+                out.push((i, title, x, w));
+            }
+            x += w;
+        }
+        out
+    }
+
+    /// Scroll a pane's strip so its active tab is fully visible.
+    fn ensure_active_tab_visible(&mut self, pid: u64) {
+        let layout = self.layout();
+        let s = layout.s;
+        let Some(geom) = layout.panes.iter().find(|g| g.id == pid).copied() else {
+            return;
+        };
+        let widths = self.pane_chip_widths(pid, s);
+        let chips_end = pane_chips_end(&geom, s);
+        let avail = (chips_end - geom.x).max(1.0);
+        let total: f32 = widths.iter().map(|(_, _, w)| *w).sum();
+        let max_scroll = (total - avail).max(0.0);
+        let Some(pane) = self.root.pane_mut(pid) else {
+            return;
+        };
+        let active = pane.active;
+        let before: f32 = widths.iter().take(active).map(|(_, _, w)| *w).sum();
+        let active_w = widths.get(active).map(|(_, _, w)| *w).unwrap_or(0.0);
+        if before < pane.scroll {
+            pane.scroll = before;
+        } else if before + active_w > pane.scroll + avail {
+            pane.scroll = before + active_w - avail;
+        }
+        pane.scroll = pane.scroll.clamp(0.0, max_scroll);
+    }
+
     /// Push every pane's grid size to every tab's PTY when it changed.
     fn sync_pane_sizes(&mut self, layout: &Layout) {
         let s = layout.s;
@@ -612,6 +688,10 @@ impl Lumen {
             .is_some_and(|w| w.fullscreen().is_some());
         let layout = self.layout();
         self.sync_pane_sizes(&layout);
+        let ids: Vec<u64> = layout.panes.iter().map(|g| g.id).collect();
+        for id in ids {
+            self.ensure_active_tab_visible(id);
+        }
         let _ = el;
     }
 
@@ -643,6 +723,9 @@ impl Lumen {
                 self.press_cell = None;
                 self.sel_session = id;
                 self.sync_title();
+                if let Some(pid) = self.focused_pane_id() {
+                    self.ensure_active_tab_visible(pid);
+                }
                 let layout = self.layout();
                 self.sync_pane_sizes(&layout);
                 if let Some(w) = &self.window {
@@ -745,6 +828,7 @@ impl Lumen {
             self.sel_session = self.focused_session();
             self.sync_title();
         }
+        self.ensure_active_tab_visible(pid);
         self.selection = None;
         self.press_cell = None;
         if let Some(w) = &self.window {
@@ -812,6 +896,9 @@ impl Lumen {
         self.selection = None;
         self.press_cell = None;
         self.sync_title();
+        if let Some(pid) = self.focused_pane_id() {
+            self.ensure_active_tab_visible(pid);
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -928,7 +1015,7 @@ impl Lumen {
         let size = ICON_BTN * s;
         let gap = ICON_GAP * s;
         let y = geom.y + (TAB_H * s - size) * 0.5;
-        let mut x = geom.x + geom.w - 8.0 * s - size * 3.0 - gap * 2.0;
+        let mut x = geom.x + geom.w - PANE_ICON_MARGIN * s - size * 3.0 - gap * 2.0;
         let mut out = Vec::with_capacity(3);
         for icon in [Icon::Terminal, Icon::Columns2, Icon::Rows2] {
             out.push((icon, [x, y, size, size]));
@@ -1390,7 +1477,13 @@ impl Lumen {
             let mut item_y = layout.breadcrumb_h + 8.0 * s;
             let pane_labels: Vec<String> = self
                 .focused_pane()
-                .map(|p| p.tabs.iter().map(|t| t.title()).collect())
+                .map(|p| {
+                    p.tabs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| format!("{}: {}", i + 1, t.title()))
+                        .collect()
+                })
                 .unwrap_or_default();
             let pane_active = self.focused_pane().map(|p| p.active).unwrap_or(0);
             for (i, title) in pane_labels.iter().enumerate() {
@@ -1486,33 +1579,32 @@ impl Lumen {
         let tab_px = (16.0 * s).round();
         let tab_row_h = TAB_H * s;
         for geom in &layout.panes {
-            let Some(pane) = self.root.pane(geom.id) else {
-                continue;
-            };
             let focused = geom.id == layout.focus_id;
+            let (active_idx, tab_count) = self
+                .root
+                .pane(geom.id)
+                .map(|p| (p.active, p.tabs.len()))
+                .unwrap_or((0, 0));
+            let chips = self.visible_chips(geom, s);
             // The classic strip surface sits behind every pane's chips.
             rects.push(solid(
                 [geom.x, geom.y, geom.w, tab_row_h],
                 self.theme.sidebar_bg,
             ));
 
-            let icons_start =
-                geom.x + geom.w - 8.0 * s - (ICON_BTN * s) * 3.0 - (ICON_GAP * s) * 2.0;
-            let mut chips: Vec<(usize, f32, f32, String, bool)> = Vec::new();
-            let mut x = geom.x;
-            for (i, tab) in pane.tabs.iter().enumerate() {
-                let title = tab.title();
-                let label_w = self.font.text_width(&title, tab_px);
-                let tab_w = (label_w + 40.0 * s).max(96.0 * s);
-                if i > 0 && x + tab_w > icons_start {
-                    break;
+            let clip0 = geom.x;
+            let clip1 = pane_chips_end(geom, s);
+            for (i, _, x, w) in &chips {
+                if *i != active_idx && self.chip_hover == Some((geom.id, *i)) {
+                    let x0 = (*x).max(clip0);
+                    let x1 = (*x + *w).min(clip1);
+                    if x1 > x0 {
+                        rects.push(solid(
+                            [x0, geom.y, x1 - x0, tab_row_h],
+                            self.theme.tab_hover,
+                        ));
+                    }
                 }
-                let active = i == pane.active;
-                chips.push((i, x, tab_w, title, active));
-                if !active && self.chip_hover == Some((geom.id, i)) {
-                    rects.push(solid([x, geom.y, tab_w, tab_row_h], self.theme.tab_hover));
-                }
-                x += tab_w;
             }
 
             // Bottom hairline. The active chip paints over it afterwards so
@@ -1522,17 +1614,19 @@ impl Lumen {
                 [geom.x, geom.y + tab_row_h - s, geom.w, s],
                 self.theme.tabbar_line,
             ));
-            for (_, cx, cw, _, active) in &chips {
-                if *active {
+            if let Some((_, _, cx, cw)) = chips.iter().find(|(i, _, _, _)| *i == active_idx) {
+                let x0 = (*cx).max(clip0);
+                let x1 = (*cx + *cw).min(clip1);
+                if x1 > x0 {
                     let bg = if focused {
                         self.theme.window_bg
                     } else {
                         self.theme.pane_inactive_bg
                     };
-                    rects.push(solid([*cx, geom.y, *cw, tab_row_h], bg));
+                    rects.push(solid([x0, geom.y, x1 - x0, tab_row_h], bg));
                     if focused {
                         rects.push(solid(
-                            [*cx, geom.y, *cw, (1.5 * s).max(1.0)],
+                            [x0, geom.y, x1 - x0, (1.5 * s).max(1.0)],
                             self.theme.folder_icon,
                         ));
                     }
@@ -1542,23 +1636,26 @@ impl Lumen {
             // Vertical separators on every chip edge. The trailing edge is
             // only drawn when there are multiple tabs, closing the strip
             // before the empty area.
-            let multi = pane.tabs.len() > 1;
-            for (idx, (_, cx, cw, _, _)) in chips.iter().enumerate() {
-                let right = *cx + *cw;
+            for (idx, (_, _, x, w)) in chips.iter().enumerate() {
+                let right = *x + *w;
                 let trailing = idx + 1 == chips.len();
-                if right < icons_start && (!trailing || multi) {
+                // The last visible chip may be clipped by the action icons;
+                // close it off at the boundary so the strip still ends with
+                // a divider.
+                let edge = if trailing { right.min(clip1) } else { right };
+                if edge > clip0 && edge <= clip1 + 0.5 * s && (!trailing || tab_count > 1) {
                     rects.push(solid(
-                        [right - 0.5 * s, geom.y, s, tab_row_h],
+                        [edge - 0.5 * s, geom.y, s, tab_row_h],
                         self.theme.tabbar_line,
                     ));
                 }
             }
 
-            for (i, cx, cw, title, _) in &chips {
+            for (i, title, cx, cw) in &chips {
                 let color = self.theme.tab_text;
                 if let Some(g) = self.font.icon(Icon::Terminal.ch(), (15.0 * s).round()) {
                     if g.w > 0.0 {
-                        texts.push(TextInstance {
+                        let mut inst = TextInstance {
                             rect: [
                                 (*cx + 8.0 * s).round(),
                                 (geom.y + (tab_row_h - g.h) * 0.5).round(),
@@ -1567,7 +1664,10 @@ impl Lumen {
                             ],
                             uv: g.uv,
                             color,
-                        });
+                        };
+                        if clip_text_x(&mut inst, clip0, clip1) {
+                            texts.push(inst);
+                        }
                     }
                 }
                 let tx = *cx + 30.0 * s;
@@ -1575,6 +1675,7 @@ impl Lumen {
                     + (tab_row_h + self.font.ui_ascent_at(tab_px)
                         - self.font.ui_descent_at(tab_px))
                         * 0.5;
+                let start = texts.len();
                 push_text(
                     &mut self.font,
                     &mut texts,
@@ -1585,12 +1686,14 @@ impl Lumen {
                     tab_px,
                     color,
                 );
+                clip_texts_since(&mut texts, start, clip0, clip1);
+
                 let close_cx = *cx + *cw - 16.0 * s;
                 let cy = geom.y + tab_row_h * 0.5;
                 let glyph_px = (15.0 * s).round();
                 if let Some(g) = self.font.glyph(0, '✕', glyph_px) {
                     if g.w > 0.0 {
-                        texts.push(TextInstance {
+                        let mut inst = TextInstance {
                             rect: [
                                 (close_cx - g.w * 0.5).round(),
                                 (cy - g.h * 0.5).round(),
@@ -1603,7 +1706,10 @@ impl Lumen {
                             } else {
                                 color
                             },
-                        });
+                        };
+                        if clip_text_x(&mut inst, clip0, clip1) {
+                            texts.push(inst);
+                        }
                     }
                 }
             }
@@ -1994,30 +2100,22 @@ impl Lumen {
         let mut pane_icon_hover = None;
         let s = layout.s;
         let tab_row_h = TAB_H * s;
-        let tab_px = (16.0 * s).round();
         for geom in &layout.panes {
             if my < geom.y || my > geom.y + tab_row_h || mx < geom.x || mx > geom.x + geom.w {
                 continue;
             }
-            if let Some(pane) = self.root.pane(geom.id) {
-                let icons_start =
-                    geom.x + geom.w - 8.0 * s - (ICON_BTN * s) * 3.0 - (ICON_GAP * s) * 2.0;
-                let mut x = geom.x;
-                for (i, tab) in pane.tabs.iter().enumerate() {
-                    let title = tab.title();
-                    let tab_w = (self.font.text_width(&title, tab_px) + 40.0 * s).max(96.0 * s);
-                    if i > 0 && x + tab_w > icons_start {
-                        break;
+            let chips_end = pane_chips_end(geom, s);
+            let chips = self.visible_chips(geom, s);
+            for (i, _, x, w) in &chips {
+                let x0 = (*x).max(geom.x);
+                let x1 = (*x + *w).min(chips_end);
+                if mx >= x0 && mx <= x1 {
+                    let close_cx = *x + *w - 16.0 * s;
+                    if close_cx >= x0 && close_cx <= x1 && (mx - close_cx).abs() <= 9.0 * s {
+                        chip_close_hover = Some((geom.id, *i));
+                    } else {
+                        chip_hover = Some((geom.id, *i));
                     }
-                    if mx >= x && mx <= x + tab_w {
-                        let close_cx = x + tab_w - 16.0 * s;
-                        if (mx - close_cx).abs() <= 9.0 * s {
-                            chip_close_hover = Some((geom.id, i));
-                        } else {
-                            chip_hover = Some((geom.id, i));
-                        }
-                    }
-                    x += tab_w;
                 }
             }
             for (icon, r) in self.pane_center_icons(geom, s) {
@@ -2447,30 +2545,19 @@ impl Lumen {
                     return;
                 }
             }
-            let tab_px = (16.0 * layout.s).round();
-            let icons_start = geom.x + geom.w
-                - 8.0 * layout.s
-                - (ICON_BTN * layout.s) * 3.0
-                - (ICON_GAP * layout.s) * 2.0;
+            let chips_end = pane_chips_end(&geom, layout.s);
             let mut action: Option<(u8, usize)> = None;
-            if let Some(pane) = self.root.pane(geom.id) {
-                let mut x = geom.x;
-                for (i, tab) in pane.tabs.iter().enumerate() {
-                    let width = (self.font.text_width(&tab.title(), tab_px) + 40.0 * layout.s)
-                        .max(96.0 * layout.s);
-                    if i > 0 && x + width > icons_start {
-                        break;
+            for (i, _, x, w) in self.visible_chips(&geom, layout.s) {
+                let x0 = x.max(geom.x);
+                let x1 = (x + w).min(chips_end);
+                if mx >= x0 && mx <= x1 {
+                    let close_cx = x + w - 16.0 * layout.s;
+                    if close_cx >= x0 && close_cx <= x1 && (mx - close_cx).abs() <= 9.0 * layout.s {
+                        action = Some((1, i));
+                    } else {
+                        action = Some((0, i));
                     }
-                    if mx >= x && mx <= x + width {
-                        let close_cx = x + width - 16.0 * layout.s;
-                        if (mx - close_cx).abs() <= 9.0 * layout.s {
-                            action = Some((1, i));
-                        } else {
-                            action = Some((0, i));
-                        }
-                        break;
-                    }
-                    x += width;
+                    break;
                 }
             }
             match action {
@@ -2520,6 +2607,46 @@ impl Lumen {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        // Hovering the tab strip scrolls it horizontally instead of the
+        // terminal.
+        let layout = self.layout();
+        let s = layout.s;
+        let mx = self.mouse.x as f32;
+        let my = self.mouse.y as f32;
+        if let Some(geom) = layout
+            .panes
+            .iter()
+            .find(|g| my >= g.y && my <= g.y + TAB_H * s && mx >= g.x && mx <= g.x + g.w)
+            .copied()
+        {
+            let widths = self.pane_chip_widths(geom.id, s);
+            let chips_end = pane_chips_end(&geom, s);
+            let avail = (chips_end - geom.x).max(1.0);
+            let total: f32 = widths.iter().map(|(_, _, w)| *w).sum();
+            let max_scroll = (total - avail).max(0.0);
+            if max_scroll > 0.0 {
+                let delta_px = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        let d = if x.abs() > y.abs() { x } else { y };
+                        d * 48.0 * s
+                    }
+                    MouseScrollDelta::PixelDelta(p) => {
+                        if p.x.abs() > p.y.abs() {
+                            p.x as f32
+                        } else {
+                            p.y as f32
+                        }
+                    }
+                };
+                if let Some(pane) = self.root.pane_mut(geom.id) {
+                    pane.scroll = (pane.scroll - delta_px).clamp(0.0, max_scroll);
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
         self.scrollbar_visible_until = Some(Instant::now() + Duration::from_millis(1200));
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -2567,6 +2694,13 @@ struct Layout {
     focus_bottom: f32,
     panes: Vec<PaneGeom>,
     dividers: Vec<[f32; 4]>,
+}
+
+/// Right edge of the chip area, leaving equal padding on both sides of the
+/// three pane-action icons.
+fn pane_chips_end(geom: &PaneGeom, s: f32) -> f32 {
+    let group_w = (ICON_BTN * s) * 3.0 + (ICON_GAP * s) * 2.0;
+    geom.x + geom.w - (PANE_ICON_MARGIN * 2.0) * s - group_w
 }
 
 #[derive(Clone, Copy)]
@@ -2721,6 +2855,36 @@ fn resolve_color(theme: &Theme, c: CellColor, default: [f32; 4]) -> [f32; 4] {
         CellColor::Default => default,
         CellColor::Palette(i) => theme.indexed(i),
         CellColor::Rgb(r, g, b) => [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0],
+    }
+}
+
+/// Clip a glyph quad horizontally, adjusting its atlas UVs so partially
+/// visible tabs render cleanly at the strip edges.
+fn clip_text_x(inst: &mut TextInstance, x0: f32, x1: f32) -> bool {
+    let [x, y, w, h] = inst.rect;
+    if w <= 0.0 || x >= x1 || x + w <= x0 {
+        return false;
+    }
+    let cx0 = x.max(x0);
+    let cx1 = (x + w).min(x1);
+    let f0 = (cx0 - x) / w;
+    let f1 = (cx1 - x) / w;
+    // `uv` is [u0, v0, u1, v1]; interpolate the horizontal range.
+    let uv = inst.uv;
+    let du = uv[2] - uv[0];
+    inst.uv = [uv[0] + du * f0, uv[1], uv[0] + du * f1, uv[3]];
+    inst.rect = [cx0, y, cx1 - cx0, h];
+    true
+}
+
+fn clip_texts_since(texts: &mut Vec<TextInstance>, start: usize, x0: f32, x1: f32) {
+    let mut i = start;
+    while i < texts.len() {
+        if clip_text_x(&mut texts[i], x0, x1) {
+            i += 1;
+        } else {
+            texts.remove(i);
+        }
     }
 }
 
@@ -3014,6 +3178,7 @@ impl ApplicationHandler<Msg> for Lumen {
                             self.sel_session = self.focused_session();
                             self.sync_title();
                         }
+                        self.ensure_active_tab_visible(pid);
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }
