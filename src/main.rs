@@ -26,7 +26,7 @@ use theme::Theme;
 
 const TITLE_H: f32 = 0.0;
 const BREADCRUMB_H: f32 = 26.0;
-const TAB_H: f32 = 30.0;
+const TAB_H: f32 = 26.0;
 const LEFT_W: f32 = 240.0;
 const RIGHT_W: f32 = 280.0;
 const TRAFFIC_W: f32 = 70.0;
@@ -42,6 +42,7 @@ pub enum Msg {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Icon {
     PanelLeft,
+    FolderClosed,
     Terminal,
     Bell,
     ArrowLeft,
@@ -60,6 +61,7 @@ impl Icon {
     fn ch(self) -> char {
         match self {
             Icon::PanelLeft => '\u{e12a}',
+            Icon::FolderClosed => '\u{e330}',
             Icon::Terminal => '\u{e20a}',
             Icon::Bell => '\u{e059}',
             Icon::ArrowLeft => '\u{e048}',
@@ -910,7 +912,7 @@ impl Lumen {
             let crumb_h = 14.0 * s;
             let crumb_y = (layout.breadcrumb_h - crumb_h) * 0.5;
             let crumb_color = self.theme.tab_text;
-            if let Some(g) = self.font.icon(Icon::Folder.ch(), (13.5 * s).round()) {
+            if let Some(g) = self.font.icon(Icon::FolderClosed.ch(), (15.0 * s).round()) {
                 if g.w > 0.0 {
                     texts.push(TextInstance {
                         rect: [
