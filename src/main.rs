@@ -1740,25 +1740,32 @@ impl Lumen {
 
                 let close_cx = *cx + *cw - TAB_CLOSE_RIGHT * s;
                 let cy = geom.y + tab_row_h * 0.5;
-                let glyph_px = (15.0 * s).round();
-                if let Some(g) = self.font.glyph(0, '✕', glyph_px) {
-                    if g.w > 0.0 {
-                        let mut inst = TextInstance {
-                            rect: [
-                                (close_cx - g.w * 0.5).round(),
-                                (cy - g.h * 0.5).round(),
-                                g.w,
-                                g.h,
-                            ],
-                            uv: g.uv,
-                            color: if self.chip_close_hover == Some((geom.id, *i)) {
-                                [1.0, 1.0, 1.0, 1.0]
-                            } else {
-                                color
-                            },
-                        };
-                        if clip_text_x(&mut inst, clip0, clip1) {
-                            texts.push(inst);
+                let glyph_px = (13.0 * s).round();
+                // Only the active tab shows its close button; inactive tabs
+                // reveal it on hover.
+                let show_close = *i == active_idx
+                    || self.chip_hover == Some((geom.id, *i))
+                    || self.chip_close_hover == Some((geom.id, *i));
+                if show_close {
+                    if let Some(g) = self.font.icon(Icon::X.ch(), glyph_px) {
+                        if g.w > 0.0 {
+                            let mut inst = TextInstance {
+                                rect: [
+                                    (close_cx - g.w * 0.5).round(),
+                                    (cy - g.h * 0.5).round(),
+                                    g.w,
+                                    g.h,
+                                ],
+                                uv: g.uv,
+                                color: if self.chip_close_hover == Some((geom.id, *i)) {
+                                    [1.0, 1.0, 1.0, 1.0]
+                                } else {
+                                    color
+                                },
+                            };
+                            if clip_text_x(&mut inst, clip0, clip1) {
+                                texts.push(inst);
+                            }
                         }
                     }
                 }
