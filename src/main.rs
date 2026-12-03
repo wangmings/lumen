@@ -51,7 +51,7 @@ enum Icon {
     PanelRight,
     Folder,
     Search,
-    Shield,
+    LibraryBig,
     Dock,
     X,
 }
@@ -69,7 +69,7 @@ impl Icon {
             Icon::PanelRight => '\u{e431}',
             Icon::Folder => '\u{e0d7}',
             Icon::Search => '\u{e151}',
-            Icon::Shield => '\u{e158}',
+            Icon::LibraryBig => '\u{e54e}',
             Icon::Dock => '\u{e5d3}',
             Icon::X => '\u{e1b2}',
         }
@@ -145,6 +145,8 @@ struct Lumen {
     scroll_drag: Option<ScrollDrag>,
     sidebar_hover: usize,
     icon_hover: Option<Icon>,
+    right_hover: usize,
+    right_selected: usize,
     sidebar_collapsed: bool,
     right_collapsed: bool,
     /// Whether the window currently occupies less than the full screen; used
@@ -199,6 +201,8 @@ impl Lumen {
             scroll_drag: None,
             sidebar_hover: usize::MAX,
             icon_hover: None,
+            right_hover: usize::MAX,
+            right_selected: 1,
             sidebar_collapsed: false,
             right_collapsed: false,
             was_fullscreen: false,
@@ -482,22 +486,51 @@ impl Lumen {
         out
     }
 
-    /// Close button sits just after the right header labels instead of being
-    /// pinned to the panel edge, which left an awkward gap after "Dock".
+    fn header_right_items(&mut self, layout: &Layout) -> Vec<(Icon, &'static str, [f32; 4], f32)> {
+        let s = layout.s;
+        let icon_px = (13.5 * s).round();
+        let label_px = (12.0 * s).round();
+        let box_h = 20.0 * s;
+        let y = (layout.breadcrumb_h - box_h) * 0.5;
+        let pad = 5.0 * s;
+        let mut rx = layout.center_x + layout.center_w + 12.0 * s;
+        let mut out = Vec::with_capacity(4);
+        for (icon, label) in [
+            (Icon::Folder, "文件"),
+            (Icon::Search, "查找"),
+            (Icon::LibraryBig, "会话"),
+            (Icon::Dock, "Dock"),
+        ] {
+            let icon_w = self
+                .font
+                .icon(icon.ch(), icon_px)
+                .map(|g| g.w)
+                .unwrap_or(box_h);
+            let tw = self.font.text_width(label, label_px);
+            let pill = [
+                rx - pad,
+                y - 0.5 * s,
+                icon_w + 6.0 * s + tw + 2.0 * pad,
+                box_h + s,
+            ];
+            out.push((icon, label, pill, icon_w));
+            rx += icon_w + 6.0 * s + tw + 20.0 * s;
+        }
+        out
+    }
+
     fn header_right_x(&mut self, layout: &Layout) -> [f32; 4] {
         let s = layout.s;
         let size = ICON_BTN * s;
         let y = (layout.breadcrumb_h - size) * 0.5;
-        let small = 20.0 * s;
-        let label_px = (13.0 * s).round();
-        let mut rx = layout.center_x + layout.center_w + 12.0 * s;
-        for label in ["文件", "查找", "保险", "Dock"] {
-            rx += small + 2.0 * s;
-            rx += self.font.text_width(label, label_px);
-            rx += 6.0 * s;
-        }
-        let max_x = layout.center_x + layout.center_w + layout.right_w - 8.0 * s - size;
-        [(rx + 10.0 * s).min(max_x), y, size, size]
+        // Pinned to the window edge so resizing the right sidebar does not
+        // drag the close button along with its labels.
+        [
+            layout.center_x + layout.center_w + layout.right_w - 8.0 * s - size,
+            y,
+            size,
+            size,
+        ]
     }
 
     fn push_icon(
@@ -839,39 +872,30 @@ impl Lumen {
             self.push_icon(&mut texts, icon, r, icon_px, icon_color);
         }
         if layout.right_w > 0.0 {
-            let right_x = layout.center_x + layout.center_w;
-            let mut rx = right_x + 12.0 * s;
-            let label_px = (13.0 * s).round();
-            let small = 20.0 * s;
-            let small_y = (layout.breadcrumb_h - small) * 0.5;
-            for (icon, label) in [
-                (Icon::Folder, Some("文件")),
-                (Icon::Search, Some("查找")),
-                (Icon::Shield, Some("保险")),
-                (Icon::Dock, Some("Dock")),
-            ] {
-                let r = [rx, small_y, small, small];
-                self.push_icon(&mut texts, icon, r, (13.5 * s).round(), icon_color);
-                rx += small + 2.0 * s;
-                if let Some(label) = label {
-                    let base = small_y
-                        + (small + self.font.ui_ascent_at(label_px)
-                            - self.font.ui_descent_at(label_px))
-                            * 0.5;
-                    let tw = self.font.text_width(label, label_px);
-                    push_text(
-                        &mut self.font,
-                        &mut texts,
-                        0,
-                        label,
-                        rx.round(),
-                        base.round(),
-                        label_px,
-                        icon_color,
-                    );
-                    rx += tw;
+            let label_px = (12.0 * s).round();
+            let items = self.header_right_items(&layout);
+            for (idx, (icon, label, pill, icon_w)) in items.iter().enumerate() {
+                if self.right_hover == idx || self.right_selected == idx {
+                    rects.push(round(*pill, self.theme.sidebar_item_hover, 7.0 * s));
                 }
-                rx += 6.0 * s;
+                let box_h = 20.0 * s;
+                let icon_rect = [pill[0] + 5.0 * s, pill[1] + 0.5 * s, *icon_w, box_h];
+                self.push_icon(&mut texts, *icon, icon_rect, (13.5 * s).round(), icon_color);
+                let text_x = icon_rect[0] + *icon_w + 6.0 * s;
+                let base = icon_rect[1]
+                    + (box_h + self.font.ui_ascent_at(label_px)
+                        - self.font.ui_descent_at(label_px))
+                        * 0.5;
+                push_text(
+                    &mut self.font,
+                    &mut texts,
+                    0,
+                    label,
+                    text_x.round(),
+                    base.round(),
+                    label_px,
+                    icon_color,
+                );
             }
             let xr = self.header_right_x(&layout);
             if self.icon_hover == Some(Icon::X) {
@@ -980,23 +1004,8 @@ impl Lumen {
         if layout.right_w > 0.0 {
             let right_x = layout.center_x + layout.center_w;
             let search_px = (13.0 * s).round();
-            let path_y = layout.breadcrumb_h + 10.0 * s;
-            let path_base = path_y + self.font.ui_ascent_at(search_px);
-            push_text(
-                &mut self.font,
-                &mut texts,
-                0,
-                self.tabs
-                    .get(self.active)
-                    .map(|t| t.session.title.as_str())
-                    .unwrap_or("~"),
-                (right_x + 14.0 * s).round(),
-                path_base.round(),
-                search_px,
-                self.theme.sidebar_text,
-            );
             let search_x = right_x + 12.0 * s;
-            let search_y = path_y + 24.0 * s;
+            let search_y = layout.breadcrumb_h + 10.0 * s;
             let search_w = (layout.right_w - 24.0 * s).max(1.0);
             let search_h = 30.0 * s;
             rects.push(round(
@@ -1464,6 +1473,14 @@ impl Lumen {
                 icon_hover = Some(Icon::X);
             }
         }
+        let mut right_hover = usize::MAX;
+        if layout.right_w > 0.0 {
+            for (idx, (_, _, r, _)) in self.header_right_items(&layout).iter().enumerate() {
+                if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
+                    right_hover = idx;
+                }
+            }
+        }
 
         let mut tab_hover = usize::MAX;
         let mut close_hover = usize::MAX;
@@ -1501,11 +1518,13 @@ impl Lumen {
             }
         }
         if icon_hover != self.icon_hover
+            || right_hover != self.right_hover
             || tab_hover != self.tab_hover
             || close_hover != self.close_hover
             || sidebar_hover != self.sidebar_hover
         {
             self.icon_hover = icon_hover;
+            self.right_hover = right_hover;
             self.tab_hover = tab_hover;
             self.close_hover = close_hover;
             self.sidebar_hover = sidebar_hover;
@@ -1827,6 +1846,15 @@ impl Lumen {
                 }
             }
             if layout.right_w > 0.0 {
+                for (idx, (_, _, r, _)) in self.header_right_items(&layout).iter().enumerate() {
+                    if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
+                        self.right_selected = idx;
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
+                }
                 let r = self.header_right_x(&layout);
                 if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
                     self.right_collapsed = true;

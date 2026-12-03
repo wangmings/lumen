@@ -53,7 +53,7 @@ impl Default for Theme {
             scrollbar_thumb_hover: srgb(0xffffff, 0.38),
             sidebar_bg: srgb(0x1b1c1f, 1.0),
             sidebar_text: srgb(0xd3d6dc, 1.0),
-            sidebar_item_hover: srgb(0x2a2c33, 1.0),
+            sidebar_item_hover: srgb(0x353740, 1.0),
             sidebar_item_active: srgb(0x5b67f2, 1.0),
             sidebar_item_active_text: srgb(0xffffff, 1.0),
             panel_input_bg: srgb(0x26272b, 1.0),
