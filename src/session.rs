@@ -134,6 +134,10 @@ impl Session {
         }
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     pub fn write(&mut self, bytes: &[u8]) {
         if self.writer.write_all(bytes).is_ok() {
             let _ = self.writer.flush();

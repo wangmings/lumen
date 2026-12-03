@@ -10,8 +10,9 @@ mod session;
 mod terminal;
 mod theme;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -35,6 +36,10 @@ const TRAFFIC_W: f32 = 70.0;
 const ICON_BTN: f32 = 22.0;
 const SCROLLBAR_W: f32 = 7.0;
 const SCROLLBAR_W_MAX: f32 = 12.0;
+const RIGHT_PAD: f32 = 12.0;
+const RIGHT_FIELD_H: f32 = 30.0;
+const RIGHT_ROW_H: f32 = 28.0;
+const VAULT_ROW_H: f32 = 46.0;
 const ICON_GAP: f32 = 2.0;
 /// Right margin of the three pane-action icons inside a pane's tab row.
 const PANE_ICON_MARGIN: f32 = 4.0;
@@ -45,6 +50,8 @@ pub enum Msg {
     Data(u64, Vec<u8>),
     Exited(u64),
     MenuAction(MenuAction),
+    FindResults(u64, Vec<FileEntry>),
+    VaultResults(Vec<VaultRow>),
 }
 
 /// Lucide glyphs embedded from `assets/fonts/lucide.ttf`.
@@ -65,6 +72,8 @@ enum Icon {
     LibraryBig,
     Dock,
     X,
+    ArrowUp,
+    File,
 }
 
 impl Icon {
@@ -85,6 +94,8 @@ impl Icon {
             Icon::LibraryBig => '\u{e54e}',
             Icon::Dock => '\u{e5d3}',
             Icon::X => '\u{e1b2}',
+            Icon::ArrowUp => '\u{e04a}',
+            Icon::File => '\u{e0c0}',
         }
     }
 }
@@ -97,6 +108,47 @@ enum SplitDir {
     Columns,
     /// Stacked panes.
     Rows,
+}
+
+#[derive(Clone)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
+#[derive(Clone)]
+pub struct VaultRow {
+    pub kind: String,
+    pub title: String,
+    pub project: String,
+    pub session: String,
+    pub modified: u64,
+}
+
+struct FilesPanel {
+    dir: PathBuf,
+    entries: Vec<FileEntry>,
+    scroll: f32,
+    hover: Option<usize>,
+    error: Option<String>,
+}
+
+struct FindPanel {
+    query: String,
+    preedit: String,
+    focused: bool,
+    results: Vec<FileEntry>,
+    scroll: f32,
+    hover: Option<usize>,
+    generation: u64,
+}
+
+struct VaultPanel {
+    rows: Vec<VaultRow>,
+    scroll: f32,
+    hover: Option<usize>,
+    loading: bool,
 }
 
 struct PaneTab {
@@ -439,6 +491,9 @@ struct Lumen {
     blink_at: Instant,
     post: PostParams,
     hud: Option<(String, Instant)>,
+    files_panel: FilesPanel,
+    find_panel: FindPanel,
+    vault_panel: VaultPanel,
     mouse: PhysicalPosition<f64>,
     chip_hover: Option<(u64, usize)>,
     chip_close_hover: Option<(u64, usize)>,
@@ -500,6 +555,32 @@ impl Lumen {
             blink_at: Instant::now() + Duration::from_millis(530),
             post: PostParams::default(),
             hud: None,
+            files_panel: {
+                let dir = home_dir();
+                let (entries, error) = read_dir_entries(&dir);
+                FilesPanel {
+                    dir,
+                    entries,
+                    scroll: 0.0,
+                    hover: None,
+                    error,
+                }
+            },
+            find_panel: FindPanel {
+                query: String::new(),
+                preedit: String::new(),
+                focused: false,
+                results: Vec::new(),
+                scroll: 0.0,
+                hover: None,
+                generation: 0,
+            },
+            vault_panel: VaultPanel {
+                rows: Vec::new(),
+                scroll: 0.0,
+                hover: None,
+                loading: false,
+            },
             mouse: PhysicalPosition::new(0.0, 0.0),
             chip_hover: None,
             chip_close_hover: None,
@@ -814,6 +895,9 @@ impl Lumen {
                 self.press_cell = None;
                 self.sel_session = id;
                 self.sync_title();
+                if self.right_selected <= 1 {
+                    self.sync_files_to_cwd();
+                }
                 if let Some(pid) = self.focused_pane_id() {
                     self.ensure_active_tab_visible(pid);
                 }
@@ -966,6 +1050,9 @@ impl Lumen {
             self.ime_area = None;
             self.sel_session = self.focused_session();
             self.sync_title();
+            if self.right_selected <= 1 {
+                self.sync_files_to_cwd();
+            }
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -987,6 +1074,9 @@ impl Lumen {
         self.selection = None;
         self.press_cell = None;
         self.sync_title();
+        if self.right_selected <= 1 {
+            self.sync_files_to_cwd();
+        }
         if let Some(pid) = self.focused_pane_id() {
             self.ensure_active_tab_visible(pid);
         }
@@ -1163,6 +1253,21 @@ impl Lumen {
         ]
     }
 
+    fn fit_label(&mut self, text: &str, px: f32, max_w: f32) -> String {
+        if self.font.text_width(text, px) <= max_w {
+            return text.to_string();
+        }
+        let mut out: String = text.to_string();
+        while !out.is_empty() {
+            out.pop();
+            let probe = format!("{out}…");
+            if self.font.text_width(&probe, px) <= max_w {
+                return probe;
+            }
+        }
+        String::new()
+    }
+
     fn push_icon(
         &mut self,
         texts: &mut Vec<TextInstance>,
@@ -1207,6 +1312,40 @@ impl Lumen {
     }
 
     fn handle_key(&mut self, el: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        if self.find_panel.focused {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.find_panel.focused = false;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.find_panel.query.pop();
+                    self.start_find();
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            if !self.mods.super_key() && !self.mods.control_key() {
+                if let Some(text) = &event.text {
+                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !filtered.is_empty() {
+                        self.find_panel.query.push_str(&filtered);
+                        self.start_find();
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
         self.wake_cursor();
         let mods = self.mods;
         let named = match &event.logical_key {
@@ -1401,6 +1540,7 @@ impl Lumen {
         let mut texts: Vec<TextInstance> = Vec::with_capacity(512);
         let mut over_rects: Vec<RectInstance> = Vec::new();
         let mut over_texts: Vec<TextInstance> = Vec::new();
+        let mut line_rects: Vec<[f32; 4]> = Vec::new();
 
         let solid = |r: [f32; 4], c: [f32; 4]| RectInstance {
             rect: r,
@@ -1461,29 +1601,9 @@ impl Lumen {
                 }
             }
         }
-        // Separator under the single global breadcrumb row. Each pane draws
-        // its own tab row below this line.
-        rects.push(solid(
-            [0.0, layout.breadcrumb_h - s, header_w, s],
-            self.theme.tabbar_line,
-        ));
-        if layout.left_w > 0.0 {
-            rects.push(solid(
-                [layout.left_w - 0.5 * s, 0.0, s, layout.h],
-                self.theme.tabbar_line,
-            ));
-        }
-        if layout.right_w > 0.0 {
-            rects.push(solid(
-                [
-                    layout.center_x + layout.center_w - 0.5 * s,
-                    0.0,
-                    s,
-                    layout.h,
-                ],
-                self.theme.tabbar_line,
-            ));
-        }
+        // Separator under the single global breadcrumb row. Drawn late so
+        // no panel surface can cover part of it.
+        line_rects.push([0.0, layout.breadcrumb_h - s, header_w, s]);
 
         // Header controls: left group, centre layout controls, right panel.
         let icon_px = (15.0 * s).round();
@@ -1634,40 +1754,9 @@ impl Lumen {
             }
         }
 
-        // ---- right sidebar: files panel --------------------------------
+        // ---- right sidebar --------------------------------------------
         if layout.right_w > 0.0 {
-            let right_x = layout.center_x + layout.center_w;
-            let search_px = (13.0 * s).round();
-            let search_x = right_x + 12.0 * s;
-            let search_y = layout.breadcrumb_h + 10.0 * s;
-            let search_w = (layout.right_w - 24.0 * s).max(1.0);
-            let search_h = 30.0 * s;
-            rects.push(round(
-                [search_x, search_y, search_w, search_h],
-                self.theme.panel_input_bg,
-                7.0 * s,
-            ));
-            let search_base = search_y
-                + (search_h + self.font.ui_ascent_at(search_px)
-                    - self.font.ui_descent_at(search_px))
-                    * 0.5;
-            self.push_icon(
-                &mut texts,
-                Icon::Search,
-                [search_x + 8.0 * s, search_y, 16.0 * s, search_h],
-                (13.0 * s).round(),
-                self.theme.sidebar_text,
-            );
-            push_text(
-                &mut self.font,
-                &mut texts,
-                0,
-                "搜索文件",
-                (search_x + 28.0 * s).round(),
-                search_base.round(),
-                search_px,
-                self.theme.sidebar_text,
-            );
+            self.draw_right_panel(&layout, s, &mut rects, &mut texts);
         }
 
         // ---- pane tab rows --------------------------------------------
@@ -1702,13 +1791,25 @@ impl Lumen {
                 }
             }
 
-            // Bottom hairline. The active chip paints over it afterwards so
-            // the active tab stays connected to the terminal, as in the
-            // original strip.
-            rects.push(solid(
-                [geom.x, geom.y + tab_row_h - s, geom.w, s],
-                self.theme.tabbar_line,
-            ));
+            // Bottom hairline segments; the active chip keeps its gap so
+            // the active tab stays connected to the terminal.
+            let line_y = geom.y + tab_row_h - s;
+            let active_span = chips
+                .iter()
+                .find(|(i, _, _, _)| *i == active_idx)
+                .map(|(_, _, x, w)| (*x, *w));
+            if let Some((ax, aw)) = active_span {
+                let ax0 = ax.max(geom.x);
+                let ax1 = (ax + aw).min(geom.x + geom.w);
+                if ax0 > geom.x {
+                    line_rects.push([geom.x, line_y, ax0 - geom.x, s]);
+                }
+                if ax1 < geom.x + geom.w {
+                    line_rects.push([ax1, line_y, geom.x + geom.w - ax1, s]);
+                }
+            } else {
+                line_rects.push([geom.x, line_y, geom.w, s]);
+            }
             if let Some((_, _, cx, cw)) = chips.iter().find(|(i, _, _, _)| *i == active_idx) {
                 let x0 = (*cx).max(clip0);
                 let x1 = (*cx + *cw).min(clip1);
@@ -1739,10 +1840,7 @@ impl Lumen {
                 // a divider.
                 let edge = if trailing { right.min(clip1) } else { right };
                 if edge > clip0 && edge <= clip1 + 0.5 * s && (!trailing || tab_count > 1) {
-                    rects.push(solid(
-                        [edge - 0.5 * s, geom.y, s, tab_row_h],
-                        self.theme.tabbar_line,
-                    ));
+                    line_rects.push([edge - 0.5 * s, geom.y, s, tab_row_h]);
                 }
             }
 
@@ -1824,9 +1922,21 @@ impl Lumen {
             }
         }
 
-        // ---- split dividers ------------------------------------------
+        // Panel edges and split dividers are collected here and painted
+        // after the terminal content, so nothing can cover them.
+        if layout.left_w > 0.0 {
+            line_rects.push([layout.left_w - 0.5 * s, 0.0, s, layout.h]);
+        }
+        if layout.right_w > 0.0 {
+            line_rects.push([
+                layout.center_x + layout.center_w - 0.5 * s,
+                0.0,
+                s,
+                layout.h,
+            ]);
+        }
         for d in &layout.dividers {
-            rects.push(solid(d.rect, self.theme.tabbar_line));
+            line_rects.push(d.rect);
         }
 
         // ---- terminal grid --------------------------------------------
@@ -2137,6 +2247,27 @@ impl Lumen {
             }
         }
 
+        // All chrome lines are painted last (hard edges) so they stay a
+        // single consistent 1pt line regardless of what is behind them.
+        for r in line_rects {
+            // Match macOS/Cmux separators: a single physical-pixel hairline
+            // using the translucent system separator colour.
+            let vertical = r[2] <= r[3];
+            let rect = if vertical {
+                let x = (r[0] + r[2] * 0.5).round();
+                [x, r[1].round(), 1.0, r[3].round().max(1.0)]
+            } else {
+                let y = (r[1] + r[3] * 0.5).round();
+                [r[0].round(), y, r[2].round().max(1.0), 1.0]
+            };
+            rects.push(RectInstance {
+                rect,
+                color: self.theme.tabbar_line,
+                params: [0.0, 0.0, 1.0, 0.0],
+                border_color: [0.0; 4],
+            });
+        }
+
         // ---- HUD ------------------------------------------------------
         if let Some((t, until)) = &self.hud {
             if *until > Instant::now() {
@@ -2176,6 +2307,390 @@ impl Lumen {
             );
         }
         self.hover_hit(layout);
+    }
+
+    fn draw_right_panel(
+        &mut self,
+        layout: &Layout,
+        s: f32,
+        rects: &mut Vec<RectInstance>,
+        texts: &mut Vec<TextInstance>,
+    ) {
+        let right_x = layout.center_x + layout.center_w;
+        let inner_x = right_x + RIGHT_PAD * s;
+        let inner_w = (layout.right_w - 2.0 * RIGHT_PAD * s).max(1.0);
+        let px = (13.0 * s).round();
+        let small = (11.0 * s).round();
+        let icon_px = (14.0 * s).round();
+        let text_color = self.theme.sidebar_text;
+        let dim = [
+            text_color[0] * 0.62,
+            text_color[1] * 0.62,
+            text_color[2] * 0.62,
+            text_color[3],
+        ];
+        let bottom = layout.h - 8.0 * s;
+        let field_y = layout.breadcrumb_h + 10.0 * s;
+        let ascent = self.font.ui_ascent_at(px);
+        let small_ascent = self.font.ui_ascent_at(small);
+        let round = |r: [f32; 4], c: [f32; 4], radius: f32| RectInstance {
+            rect: r,
+            color: c,
+            params: [radius, 0.0, 0.0, 0.0],
+            border_color: [0.0; 4],
+        };
+
+        match self.right_selected {
+            0 => {
+                // Files: path header plus a directory listing.
+                rects.push(round(
+                    [inner_x, field_y, inner_w, RIGHT_FIELD_H * s],
+                    self.theme.panel_input_bg,
+                    7.0 * s,
+                ));
+                self.push_icon(
+                    texts,
+                    Icon::ArrowUp,
+                    [inner_x + 8.0 * s, field_y, 16.0 * s, RIGHT_FIELD_H * s],
+                    icon_px,
+                    text_color,
+                );
+                let path_text = shorten_path(&self.files_panel.dir);
+                let label = self.fit_label(&path_text, px, inner_w - 40.0 * s);
+                let base =
+                    field_y + (RIGHT_FIELD_H * s + ascent - self.font.ui_descent_at(px)) * 0.5;
+                push_text(
+                    &mut self.font,
+                    texts,
+                    0,
+                    &label,
+                    (inner_x + 30.0 * s).round(),
+                    base.round(),
+                    px,
+                    text_color,
+                );
+
+                let top = right_list_top(0, s, layout.breadcrumb_h);
+                let row_h = RIGHT_ROW_H * s;
+                let count = self.files_panel.entries.len();
+                let max_scroll = (count as f32 * row_h - (bottom - top)).max(0.0);
+                self.files_panel.scroll = self.files_panel.scroll.clamp(0.0, max_scroll);
+                let scroll = self.files_panel.scroll;
+                if count == 0 {
+                    let msg = self
+                        .files_panel
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "空目录".into());
+                    let label = self.fit_label(&msg, px, inner_w - 16.0 * s);
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        &label,
+                        (inner_x + 8.0 * s).round(),
+                        (top + 8.0 * s + ascent).round(),
+                        px,
+                        dim,
+                    );
+                }
+                for i in 0..count {
+                    let (name, is_dir) = {
+                        let entry = &self.files_panel.entries[i];
+                        (entry.name.clone(), entry.is_dir)
+                    };
+                    let y = top + i as f32 * row_h - scroll;
+                    if y >= bottom {
+                        break;
+                    }
+                    if y + row_h <= top {
+                        continue;
+                    }
+                    if self.files_panel.hover == Some(i) {
+                        let y0 = y.max(top - 2.0 * s);
+                        let y1 = (y + row_h).min(bottom + 2.0 * s);
+                        if y1 > y0 {
+                            rects.push(round(
+                                [inner_x, y0, inner_w, y1 - y0],
+                                self.theme.sidebar_item_hover,
+                                6.0 * s,
+                            ));
+                        }
+                    }
+                    let start = texts.len();
+                    let icon = if is_dir {
+                        Icon::FolderClosed
+                    } else {
+                        Icon::File
+                    };
+                    self.push_icon(
+                        texts,
+                        icon,
+                        [inner_x + 8.0 * s, y, 16.0 * s, row_h],
+                        icon_px,
+                        text_color,
+                    );
+                    let label = self.fit_label(&name, px, inner_w - 40.0 * s);
+                    let base = y + (row_h + ascent - self.font.ui_descent_at(px)) * 0.5;
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        &label,
+                        (inner_x + 30.0 * s).round(),
+                        base.round(),
+                        px,
+                        text_color,
+                    );
+                    clip_texts_rect(texts, start, inner_x, top, inner_x + inner_w, bottom);
+                }
+            }
+            1 => {
+                // Find: filter field plus matching files.
+                rects.push(round(
+                    [inner_x, field_y, inner_w, RIGHT_FIELD_H * s],
+                    self.theme.panel_input_bg,
+                    7.0 * s,
+                ));
+                self.push_icon(
+                    texts,
+                    Icon::Search,
+                    [inner_x + 8.0 * s, field_y, 16.0 * s, RIGHT_FIELD_H * s],
+                    (13.0 * s).round(),
+                    text_color,
+                );
+                let base =
+                    field_y + (RIGHT_FIELD_H * s + ascent - self.font.ui_descent_at(px)) * 0.5;
+                let text_x = inner_x + 28.0 * s;
+                let query = format!("{}{}", self.find_panel.query, self.find_panel.preedit);
+                if query.is_empty() {
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        "搜索文件",
+                        text_x.round(),
+                        base.round(),
+                        px,
+                        dim,
+                    );
+                } else {
+                    let label = self.fit_label(&query, px, inner_w - 40.0 * s);
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        &label,
+                        text_x.round(),
+                        base.round(),
+                        px,
+                        text_color,
+                    );
+                }
+                if self.find_panel.focused {
+                    let width = if query.is_empty() {
+                        0.0
+                    } else {
+                        self.font.text_width(&query, px)
+                    };
+                    let cx = (text_x + width + s).min(inner_x + inner_w - 6.0 * s);
+                    rects.push(RectInstance {
+                        rect: [
+                            cx.round(),
+                            (field_y + 7.0 * s).round(),
+                            s.max(1.5),
+                            (RIGHT_FIELD_H - 14.0) * s,
+                        ],
+                        color: self.theme.cursor,
+                        params: [0.0; 4],
+                        border_color: [0.0; 4],
+                    });
+                }
+
+                let top = right_list_top(1, s, layout.breadcrumb_h);
+                let row_h = RIGHT_ROW_H * s;
+                if self.find_panel.query.is_empty() && self.find_panel.preedit.is_empty() {
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        "输入文件名搜索",
+                        (inner_x + 8.0 * s).round(),
+                        (top + 8.0 * s + ascent).round(),
+                        px,
+                        dim,
+                    );
+                } else {
+                    let count = self.find_panel.results.len();
+                    let max_scroll = (count as f32 * row_h - (bottom - top)).max(0.0);
+                    self.find_panel.scroll = self.find_panel.scroll.clamp(0.0, max_scroll);
+                    let scroll = self.find_panel.scroll;
+                    if count == 0 {
+                        push_text(
+                            &mut self.font,
+                            texts,
+                            0,
+                            "没有匹配的文件",
+                            (inner_x + 8.0 * s).round(),
+                            (top + 8.0 * s + ascent).round(),
+                            px,
+                            dim,
+                        );
+                    }
+                    for i in 0..count {
+                        let (name, is_dir) = {
+                            let entry = &self.find_panel.results[i];
+                            (entry.name.clone(), entry.is_dir)
+                        };
+                        let y = top + i as f32 * row_h - scroll;
+                        if y >= bottom {
+                            break;
+                        }
+                        if y + row_h <= top {
+                            continue;
+                        }
+                        if self.find_panel.hover == Some(i) {
+                            let y0 = y.max(top - 2.0 * s);
+                            let y1 = (y + row_h).min(bottom + 2.0 * s);
+                            if y1 > y0 {
+                                rects.push(round(
+                                    [inner_x, y0, inner_w, y1 - y0],
+                                    self.theme.sidebar_item_hover,
+                                    6.0 * s,
+                                ));
+                            }
+                        }
+                        let start = texts.len();
+                        let icon = if is_dir {
+                            Icon::FolderClosed
+                        } else {
+                            Icon::File
+                        };
+                        self.push_icon(
+                            texts,
+                            icon,
+                            [inner_x + 8.0 * s, y, 16.0 * s, row_h],
+                            icon_px,
+                            text_color,
+                        );
+                        let name = self.fit_label(&name, px, inner_w - 40.0 * s);
+                        let name_base = y + (row_h + ascent - self.font.ui_descent_at(px)) * 0.5;
+                        push_text(
+                            &mut self.font,
+                            texts,
+                            0,
+                            &name,
+                            (inner_x + 30.0 * s).round(),
+                            name_base.round(),
+                            px,
+                            text_color,
+                        );
+                        clip_texts_rect(texts, start, inner_x, top, inner_x + inner_w, bottom);
+                    }
+                }
+            }
+            2 => {
+                // Sessions: local AI agent transcripts (Claude / Codex).
+                let header = format!("AI 会话 · {}", self.vault_panel.rows.len());
+                push_text(
+                    &mut self.font,
+                    texts,
+                    0,
+                    &header,
+                    (inner_x + 2.0 * s).round(),
+                    (layout.breadcrumb_h + 10.0 * s + small_ascent).round(),
+                    small,
+                    dim,
+                );
+                let top = right_list_top(2, s, layout.breadcrumb_h);
+                let row_h = VAULT_ROW_H * s;
+                let count = self.vault_panel.rows.len();
+                let max_scroll = (count as f32 * row_h - (bottom - top)).max(0.0);
+                self.vault_panel.scroll = self.vault_panel.scroll.clamp(0.0, max_scroll);
+                let scroll = self.vault_panel.scroll;
+                if count == 0 {
+                    let msg = if self.vault_panel.loading {
+                        "正在加载会话…"
+                    } else {
+                        "没有找到 AI 会话"
+                    };
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        msg,
+                        (inner_x + 2.0 * s).round(),
+                        (top + 4.0 * s + ascent).round(),
+                        px,
+                        dim,
+                    );
+                }
+                for i in 0..count {
+                    let (title, sub) = {
+                        let row = &self.vault_panel.rows[i];
+                        (
+                            row.title.clone(),
+                            format!(
+                                "{} · {} · {}",
+                                row.kind,
+                                shorten_path(Path::new(&row.project)),
+                                relative_time(row.modified)
+                            ),
+                        )
+                    };
+                    let y = top + i as f32 * row_h - scroll;
+                    if y >= bottom {
+                        break;
+                    }
+                    if y + row_h <= top {
+                        continue;
+                    }
+                    if self.vault_panel.hover == Some(i) {
+                        let y0 = y.max(top - 2.0 * s);
+                        let y1 = (y + row_h).min(bottom + 2.0 * s);
+                        if y1 > y0 {
+                            rects.push(round(
+                                [inner_x, y0, inner_w, y1 - y0],
+                                self.theme.sidebar_item_hover,
+                                6.0 * s,
+                            ));
+                        }
+                    }
+                    let start = texts.len();
+                    self.push_icon(
+                        texts,
+                        Icon::Terminal,
+                        [inner_x + 8.0 * s, y, 16.0 * s, row_h],
+                        icon_px,
+                        text_color,
+                    );
+                    let title = self.fit_label(&title, px, inner_w - 40.0 * s);
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        &title,
+                        (inner_x + 30.0 * s).round(),
+                        (y + 24.0 * s).round(),
+                        px,
+                        text_color,
+                    );
+                    let sub = self.fit_label(&sub, small, inner_w - 40.0 * s);
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        &sub,
+                        (inner_x + 30.0 * s).round(),
+                        (y + 38.0 * s).round(),
+                        small,
+                        dim,
+                    );
+                    clip_texts_rect(texts, start, inner_x, top, inner_x + inner_w, bottom);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn hover_hit(&mut self, layout: Layout) {
@@ -2234,6 +2749,32 @@ impl Lumen {
             }
         }
 
+        let mut files_hover = None;
+        let mut find_hover = None;
+        let mut vault_hover = None;
+        if layout.right_w > 0.0 && mx >= layout.center_x + layout.center_w {
+            let top = right_list_top(self.right_selected, s, layout.breadcrumb_h);
+            if my >= top {
+                let row_h = right_row_height(self.right_selected, s);
+                let (scroll, count) = match self.right_selected {
+                    0 => (self.files_panel.scroll, self.files_panel.entries.len()),
+                    1 => (self.find_panel.scroll, self.find_panel.results.len()),
+                    2 => (self.vault_panel.scroll, self.vault_panel.rows.len()),
+                    _ => (0.0, 0),
+                };
+                let idx = ((my - top + scroll) / row_h).floor();
+                if idx >= 0.0 && (idx as usize) < count {
+                    let idx = idx as usize;
+                    match self.right_selected {
+                        0 => files_hover = Some(idx),
+                        1 => find_hover = Some(idx),
+                        2 => vault_hover = Some(idx),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         let item_h = 52.0 * s;
         let item_gap = 6.0 * s;
         let item_margin = 8.0 * s;
@@ -2256,6 +2797,9 @@ impl Lumen {
             || chip_close_hover != self.chip_close_hover
             || pane_icon_hover != self.pane_icon_hover
             || sidebar_hover != self.sidebar_hover
+            || files_hover != self.files_panel.hover
+            || find_hover != self.find_panel.hover
+            || vault_hover != self.vault_panel.hover
         {
             self.icon_hover = icon_hover;
             self.right_hover = right_hover;
@@ -2263,6 +2807,9 @@ impl Lumen {
             self.chip_close_hover = chip_close_hover;
             self.pane_icon_hover = pane_icon_hover;
             self.sidebar_hover = sidebar_hover;
+            self.files_panel.hover = files_hover;
+            self.find_panel.hover = find_hover;
+            self.vault_panel.hover = vault_hover;
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -2673,6 +3220,157 @@ impl Lumen {
         }
     }
 
+    fn sync_files_to_cwd(&mut self) {
+        let cwd = self
+            .focused_tab()
+            .and_then(|tab| tab.session.pid())
+            .and_then(shell_cwd);
+        if let Some(cwd) = cwd {
+            if cwd != self.files_panel.dir {
+                let (entries, error) = read_dir_entries(&cwd);
+                self.files_panel = FilesPanel {
+                    dir: cwd,
+                    entries,
+                    scroll: 0.0,
+                    hover: None,
+                    error,
+                };
+            }
+        }
+    }
+
+    fn files_go_up(&mut self) {
+        let Some(parent) = self.files_panel.dir.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let (entries, error) = read_dir_entries(&parent);
+        self.files_panel = FilesPanel {
+            dir: parent,
+            entries,
+            scroll: 0.0,
+            hover: None,
+            error,
+        };
+    }
+
+    fn load_vault(&mut self) {
+        self.vault_panel.loading = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let rows = scan_vault();
+            let _ = proxy.send_event(Msg::VaultResults(rows));
+        });
+    }
+
+    fn start_find(&mut self) {
+        self.find_panel.generation = self.find_panel.generation.wrapping_add(1);
+        let generation = self.find_panel.generation;
+        let mut query = self.find_panel.query.trim().to_string();
+        query.push_str(self.find_panel.preedit.trim());
+        if query.is_empty() {
+            self.find_panel.results.clear();
+            self.find_panel.scroll = 0.0;
+            return;
+        }
+        let root = self.files_panel.dir.clone();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            let results = scan_find(&root, &query);
+            let _ = proxy.send_event(Msg::FindResults(generation, results));
+        });
+    }
+
+    fn activate_entry(&mut self, entry: FileEntry) {
+        if entry.is_dir {
+            let (entries, error) = read_dir_entries(&entry.path);
+            self.files_panel = FilesPanel {
+                dir: entry.path,
+                entries,
+                scroll: 0.0,
+                hover: None,
+                error,
+            };
+            self.right_selected = 0;
+        } else if let Ok(mut cb) = arboard::Clipboard::new() {
+            let path = entry.path.display().to_string();
+            let _ = cb.set_text(&path);
+            self.hud_text(format!("已复制路径: {}", entry.name), 1800);
+        }
+    }
+
+    fn on_right_panel_click(&mut self, layout: &Layout, mx: f32, my: f32) {
+        let s = layout.s;
+        let right_x = layout.center_x + layout.center_w;
+        let inner_x = right_x + RIGHT_PAD * s;
+        let field_y = layout.breadcrumb_h + 10.0 * s;
+        let field_h = RIGHT_FIELD_H * s;
+        let top = right_list_top(self.right_selected, s, layout.breadcrumb_h);
+
+        if my < top {
+            match self.right_selected {
+                0 => {
+                    if my >= field_y && my <= field_y + field_h && mx <= inner_x + 30.0 * s {
+                        self.files_go_up();
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                }
+                1 if my >= field_y && my <= field_y + field_h => {
+                    self.find_panel.focused = true;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let row_h = right_row_height(self.right_selected, s);
+        let scroll = match self.right_selected {
+            0 => self.files_panel.scroll,
+            1 => self.find_panel.scroll,
+            2 => self.vault_panel.scroll,
+            _ => 0.0,
+        };
+        let index = ((my - top + scroll) / row_h).floor();
+        if index < 0.0 {
+            return;
+        }
+        let index = index as usize;
+
+        match self.right_selected {
+            0 => {
+                if let Some(entry) = self.files_panel.entries.get(index).cloned() {
+                    self.activate_entry(entry);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            1 => {
+                self.find_panel.focused = true;
+                if let Some(entry) = self.find_panel.results.get(index).cloned() {
+                    self.activate_entry(entry);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            2 => {
+                if let Some(row) = self.vault_panel.rows.get(index).cloned() {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(&row.session);
+                    }
+                    self.hud_text(format!("已复制 {} 会话 ID", row.kind), 1800);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn on_right_click(&mut self) {
         let layout = self.layout();
         let mx = self.mouse.x as f32;
@@ -2711,6 +3409,7 @@ impl Lumen {
         let layout = self.layout();
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
+        self.find_panel.focused = false;
 
         if self.try_begin_scrollbar_drag(&layout, mx, my) {
             return;
@@ -2784,6 +3483,12 @@ impl Lumen {
                 for (idx, (_, _, r, _)) in self.header_right_items(&layout).iter().enumerate() {
                     if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
                         self.right_selected = idx;
+                        if idx == 0 || idx == 1 {
+                            self.sync_files_to_cwd();
+                        }
+                        if idx == 2 {
+                            self.load_vault();
+                        }
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }
@@ -2828,6 +3533,7 @@ impl Lumen {
             return;
         }
         if layout.right_w > 0.0 && mx >= layout.center_x + layout.center_w {
+            self.on_right_panel_click(&layout, mx, my);
             return;
         }
 
@@ -2919,6 +3625,52 @@ impl Lumen {
         let s = layout.s;
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
+        if layout.right_w > 0.0 && mx >= layout.center_x + layout.center_w {
+            let top = right_list_top(self.right_selected, s, layout.breadcrumb_h);
+            let row_h = right_row_height(self.right_selected, s);
+            let count = match self.right_selected {
+                0 => self.files_panel.entries.len(),
+                1 => self.find_panel.results.len(),
+                2 => self.vault_panel.rows.len(),
+                _ => 0,
+            };
+            let bottom = layout.h - 8.0 * s;
+            let max_scroll = (count as f32 * row_h - (bottom - top)).max(0.0);
+            if max_scroll > 0.0 {
+                let delta_px = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        let d = if x.abs() > y.abs() { x } else { y };
+                        d * 48.0 * s
+                    }
+                    MouseScrollDelta::PixelDelta(p) => {
+                        if p.x.abs() > p.y.abs() {
+                            p.x as f32
+                        } else {
+                            p.y as f32
+                        }
+                    }
+                };
+                match self.right_selected {
+                    0 => {
+                        self.files_panel.scroll =
+                            (self.files_panel.scroll - delta_px).clamp(0.0, max_scroll);
+                    }
+                    1 => {
+                        self.find_panel.scroll =
+                            (self.find_panel.scroll - delta_px).clamp(0.0, max_scroll);
+                    }
+                    2 => {
+                        self.vault_panel.scroll =
+                            (self.vault_panel.scroll - delta_px).clamp(0.0, max_scroll);
+                    }
+                    _ => {}
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
         if let Some(geom) = layout
             .panes
             .iter()
@@ -3441,25 +4193,45 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::Ime(ime) => match ime {
                 Ime::Commit(text) => {
                     if !text.is_empty() {
-                        self.preedit.clear();
-                        self.wake_cursor();
-                        self.selection = None;
-                        self.reset_scroll();
-                        if let Some(tab) = self.focused_tab_mut() {
-                            tab.session.write(text.as_bytes());
+                        if self.find_panel.focused {
+                            self.find_panel.query.push_str(&text);
+                            self.find_panel.preedit.clear();
+                            self.start_find();
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        } else {
+                            self.preedit.clear();
+                            self.wake_cursor();
+                            self.selection = None;
+                            self.reset_scroll();
+                            if let Some(tab) = self.focused_tab_mut() {
+                                tab.session.write(text.as_bytes());
+                            }
                         }
                     }
                 }
                 Ime::Preedit(text, _) => {
-                    if self.preedit != text {
+                    if self.find_panel.focused {
+                        if self.find_panel.preedit != text {
+                            self.find_panel.preedit = text;
+                            self.start_find();
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
+                    } else if self.preedit != text {
                         self.preedit = text;
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }
                     }
                 }
-                Ime::Disabled if !self.preedit.is_empty() => {
+                Ime::Disabled
+                    if !self.preedit.is_empty() || !self.find_panel.preedit.is_empty() =>
+                {
                     self.preedit.clear();
+                    self.find_panel.preedit.clear();
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -3496,6 +4268,22 @@ impl ApplicationHandler<Msg> for Lumen {
                 }
             }
             Msg::MenuAction(action) => self.run_menu_action(action),
+            Msg::FindResults(generation, results) => {
+                if generation == self.find_panel.generation {
+                    self.find_panel.results = results;
+                    self.find_panel.scroll = 0.0;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            Msg::VaultResults(rows) => {
+                self.vault_panel.rows = rows;
+                self.vault_panel.loading = false;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             Msg::Exited(id) => {
                 // A tab's shell exited: drop that tab, or its pane when it was
                 // the last tab in the pane.
@@ -3563,6 +4351,283 @@ impl ApplicationHandler<Msg> for Lumen {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
+}
+
+fn right_list_top(tab: usize, s: f32, breadcrumb_h: f32) -> f32 {
+    match tab {
+        2 => breadcrumb_h + 38.0 * s,
+        _ => breadcrumb_h + 48.0 * s,
+    }
+}
+
+fn right_row_height(tab: usize, s: f32) -> f32 {
+    if tab == 2 {
+        VAULT_ROW_H * s
+    } else {
+        RIGHT_ROW_H * s
+    }
+}
+
+fn relative_time(modified: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let delta = now.saturating_sub(modified);
+    if delta < 60 {
+        "刚刚".to_string()
+    } else if delta < 3600 {
+        format!("{} 分钟前", delta / 60)
+    } else if delta < 86_400 {
+        format!("{} 小时前", delta / 3600)
+    } else {
+        format!("{} 天前", delta / 86_400)
+    }
+}
+
+fn clip_text_y(inst: &mut TextInstance, y0: f32, y1: f32) -> bool {
+    let [x, y, w, h] = inst.rect;
+    if h <= 0.0 || y >= y1 || y + h <= y0 {
+        return false;
+    }
+    let cy0 = y.max(y0);
+    let cy1 = (y + h).min(y1);
+    let f0 = (cy0 - y) / h;
+    let f1 = (cy1 - y) / h;
+    let uv = inst.uv;
+    let dv = uv[3] - uv[1];
+    inst.uv = [uv[0], uv[1] + dv * f0, uv[2], uv[1] + dv * f1];
+    inst.rect = [x, cy0, w, cy1 - cy0];
+    true
+}
+
+fn clip_texts_rect(
+    texts: &mut Vec<TextInstance>,
+    start: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) {
+    let mut i = start;
+    while i < texts.len() {
+        if clip_text_x(&mut texts[i], x0, x1) && clip_text_y(&mut texts[i], y0, y1) {
+            i += 1;
+        } else {
+            texts.remove(i);
+        }
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn read_dir_entries(dir: &Path) -> (Vec<FileEntry>, Option<String>) {
+    match std::fs::read_dir(dir) {
+        Ok(read) => {
+            let mut entries = Vec::new();
+            for entry in read.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                entries.push(FileEntry { name, path, is_dir });
+            }
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            (entries, None)
+        }
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    }
+}
+
+fn shorten_path(path: &Path) -> String {
+    let home = home_dir();
+    match path.strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+fn shell_cwd(pid: u32) -> Option<PathBuf> {
+    let output = std::process::Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('n') {
+            if !rest.is_empty() {
+                return Some(PathBuf::from(rest));
+            }
+        }
+    }
+    None
+}
+
+fn json_string_field(text: &str, key: &str) -> Option<String> {
+    let start = text.find(key)? + key.len();
+    let mut out = String::new();
+    let mut chars = text[start..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'u' => {
+                    let hex: String = (0..4).filter_map(|_| chars.next()).collect();
+                    if let Ok(v) = u32::from_str_radix(&hex, 16) {
+                        if let Some(c) = char::from_u32(v) {
+                            out.push(c);
+                        }
+                    }
+                }
+                other => out.push(other),
+            },
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+fn scan_find(root: &Path, query: &str) -> Vec<FileEntry> {
+    let needle = query.to_lowercase();
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 7 || out.len() >= 300 {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            if matches!(name.as_str(), "node_modules" | "target" | "dist" | "build") {
+                continue;
+            }
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if name.to_lowercase().contains(&needle) {
+                out.push(FileEntry {
+                    name,
+                    path: path.clone(),
+                    is_dir,
+                });
+                if out.len() >= 300 {
+                    break;
+                }
+            }
+            if is_dir {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    out.sort_by_key(|entry| entry.name.to_lowercase());
+    out
+}
+
+fn scan_vault() -> Vec<VaultRow> {
+    let home = home_dir();
+    let mut files: Vec<(PathBuf, &'static str)> = Vec::new();
+
+    let claude = home.join(".claude/projects");
+    if let Ok(projects) = std::fs::read_dir(&claude) {
+        for project in projects.flatten() {
+            let project_path = project.path();
+            if !project_path.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(&project_path) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|e| e == "jsonl") {
+                        files.push((path, "Claude"));
+                    }
+                }
+            }
+        }
+    }
+
+    let codex = home.join(".codex/sessions");
+    let mut stack = vec![(codex, 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 5 {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push((path, depth + 1));
+            } else if path.extension().is_some_and(|e| e == "jsonl") {
+                files.push((path, "Codex"));
+            }
+        }
+    }
+
+    let mut rows: Vec<(u64, VaultRow)> = Vec::new();
+    for (path, kind) in files {
+        let modified = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let text = std::fs::read_to_string(&path)
+            .map(|t| t.chars().take(16_000).collect::<String>())
+            .unwrap_or_default();
+        let title = json_string_field(&text, "\"summary\":\"")
+            .or_else(|| json_string_field(&text, "\"text\":\""))
+            .or_else(|| json_string_field(&text, "\"content\":\""))
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            });
+        let project = json_string_field(&text, "\"cwd\":\"").unwrap_or_else(|| {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        });
+        let session = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        rows.push((
+            modified,
+            VaultRow {
+                kind: kind.to_string(),
+                title,
+                project,
+                session,
+                modified,
+            },
+        ));
+    }
+    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
+    rows.into_iter().take(200).map(|(_, row)| row).collect()
 }
 
 fn zsh_history_commands() -> Vec<String> {

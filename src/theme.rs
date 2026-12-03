@@ -44,7 +44,7 @@ impl Default for Theme {
         Self {
             window_bg: srgb(0x161618, 1.0),
             pane_inactive_bg: srgb(0x121214, 1.0),
-            tabbar_line: srgb(0x292a2f, 1.0),
+            tabbar_line: srgb(0xffffff, 0.098),
             tab_hover: srgb(0x26272c, 1.0),
             tab_text: srgb(0xe6e6ea, 1.0),
             fg: srgb(0xd8d8d8, 1.0),
@@ -90,7 +90,7 @@ impl Theme {
         Self {
             window_bg: srgb(0xfaf9f6, 1.0),
             pane_inactive_bg: srgb(0xf2f1ec, 1.0),
-            tabbar_line: srgb(0xd2d0ca, 1.0),
+            tabbar_line: srgb(0x000000, 0.15),
             tab_hover: srgb(0xf3f2ee, 1.0),
             tab_text: srgb(0x2b2b31, 1.0),
             fg: srgb(0x2c2c31, 1.0),
