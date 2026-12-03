@@ -36,6 +36,8 @@ const SCROLLBAR_W_MAX: f32 = 12.0;
 const ICON_GAP: f32 = 2.0;
 /// Right margin of the three pane-action icons inside a pane's tab row.
 const PANE_ICON_MARGIN: f32 = 4.0;
+/// Distance from a tab chip's right edge to the close glyph's centre.
+const TAB_CLOSE_RIGHT: f32 = 12.0;
 
 pub enum Msg {
     Data(u64, Vec<u8>),
@@ -54,6 +56,7 @@ enum Icon {
     Columns2,
     Rows2,
     PanelRight,
+    Plus,
     Folder,
     Search,
     LibraryBig,
@@ -73,6 +76,7 @@ impl Icon {
             Icon::Columns2 => '\u{e098}',
             Icon::Rows2 => '\u{e439}',
             Icon::PanelRight => '\u{e431}',
+            Icon::Plus => '\u{e13d}',
             Icon::Folder => '\u{e0d7}',
             Icon::Search => '\u{e151}',
             Icon::LibraryBig => '\u{e54e}',
@@ -619,7 +623,7 @@ impl Lumen {
 
     /// `(index, title, width)` for every tab in a pane's strip.
     fn pane_chip_widths(&mut self, pid: u64, s: f32) -> Vec<(usize, String, f32)> {
-        let tab_px = (16.0 * s).round();
+        let tab_px = (13.0 * s).round();
         let Some(pane) = self.root.pane(pid) else {
             return Vec::new();
         };
@@ -1043,6 +1047,7 @@ impl Lumen {
             Icon::PanelLeft,
             Icon::PanelRight,
             Icon::Bell,
+            Icon::Plus,
             Icon::ArrowLeft,
             Icon::ArrowRight,
         ];
@@ -1621,7 +1626,7 @@ impl Lumen {
         }
 
         // ---- pane tab rows --------------------------------------------
-        let tab_px = (16.0 * s).round();
+        let tab_px = (13.0 * s).round();
         let tab_row_h = TAB_H * s;
         for geom in &layout.panes {
             let focused = geom.id == layout.focus_id;
@@ -1733,7 +1738,7 @@ impl Lumen {
                 );
                 clip_texts_since(&mut texts, start, clip0, clip1);
 
-                let close_cx = *cx + *cw - 16.0 * s;
+                let close_cx = *cx + *cw - TAB_CLOSE_RIGHT * s;
                 let cy = geom.y + tab_row_h * 0.5;
                 let glyph_px = (15.0 * s).round();
                 if let Some(g) = self.font.glyph(0, '✕', glyph_px) {
@@ -2155,7 +2160,7 @@ impl Lumen {
                 let x0 = (*x).max(geom.x);
                 let x1 = (*x + *w).min(chips_end);
                 if mx >= x0 && mx <= x1 {
-                    let close_cx = *x + *w - 16.0 * s;
+                    let close_cx = *x + *w - TAB_CLOSE_RIGHT * s;
                     if close_cx >= x0 && close_cx <= x1 && (mx - close_cx).abs() <= 9.0 * s {
                         chip_close_hover = Some((geom.id, *i));
                     } else {
@@ -2590,6 +2595,7 @@ impl Lumen {
                     match icon {
                         Icon::PanelLeft => self.sidebar_collapsed = !self.sidebar_collapsed,
                         Icon::PanelRight => self.right_collapsed = !self.right_collapsed,
+                        Icon::Plus => self.new_tab(el),
                         _ => {}
                     }
                     if let Some(w) = &self.window {
@@ -2675,7 +2681,7 @@ impl Lumen {
                 let x0 = x.max(geom.x);
                 let x1 = (x + w).min(chips_end);
                 if mx >= x0 && mx <= x1 {
-                    let close_cx = x + w - 16.0 * layout.s;
+                    let close_cx = x + w - TAB_CLOSE_RIGHT * layout.s;
                     if close_cx >= x0 && close_cx <= x1 && (mx - close_cx).abs() <= 9.0 * layout.s {
                         action = Some((1, i));
                     } else {
