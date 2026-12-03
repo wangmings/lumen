@@ -1154,6 +1154,19 @@ impl Lumen {
             [0.0, 0.0, header_w, layout.breadcrumb_h],
             self.theme.sidebar_bg,
         ));
+        // Keep the original terminal background on the focused pane; make
+        // the other panes only slightly darker so their hairlines stay
+        // visible.
+        if layout.panes.len() > 1 {
+            for geom in &layout.panes {
+                if !geom.focused {
+                    rects.push(solid(
+                        [geom.x, geom.y, geom.w, geom.h],
+                        self.theme.pane_inactive_bg,
+                    ));
+                }
+            }
+        }
         // Separator under the single global breadcrumb row. Each pane draws
         // its own tab row below this line.
         rects.push(solid(
@@ -1368,21 +1381,20 @@ impl Lumen {
             let tab_w = (self.font.text_width(&title, tab_px) + 40.0 * s).max(96.0 * s);
             let chip = [geom.x, geom.y, tab_w, tab_row_h];
             let focused = geom.id == layout.focus_id;
+            if self.pane_tab_hover == Some(geom.id) && !focused {
+                rects.push(solid(chip, self.theme.tab_hover));
+            }
+            // Hairline under every pane's tab row, focused or not.
+            rects.push(solid(
+                [geom.x, geom.y + tab_row_h - s, geom.w, s],
+                self.theme.tabbar_line,
+            ));
             if focused {
                 // Blue rule over the focused pane's chip.
                 rects.push(solid(
                     [geom.x, geom.y, tab_w, (1.5 * s).max(1.0)],
                     self.theme.folder_icon,
                 ));
-            } else {
-                // Unfocused headers are closed off by a hairline.
-                rects.push(solid(
-                    [geom.x, geom.y + tab_row_h - s, geom.w, s],
-                    self.theme.tabbar_line,
-                ));
-                if self.pane_tab_hover == Some(geom.id) {
-                    rects.push(solid(chip, self.theme.tab_hover));
-                }
             }
             let color = self.theme.tab_text;
             if let Some(g) = self.font.icon(Icon::Terminal.ch(), (15.0 * s).round()) {

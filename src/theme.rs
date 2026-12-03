@@ -15,6 +15,9 @@ pub const fn srgb(hex: u32, a: f32) -> Rgba {
 
 pub struct Theme {
     pub window_bg: Rgba,
+    /// Slightly darker surface for panes without keyboard focus, so the
+    /// active split keeps the original terminal background.
+    pub pane_inactive_bg: Rgba,
     pub tabbar_line: Rgba,
     pub tab_hover: Rgba,
     pub tab_text: Rgba,
@@ -40,6 +43,7 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             window_bg: srgb(0x161618, 1.0),
+            pane_inactive_bg: srgb(0x121214, 1.0),
             tabbar_line: srgb(0x292a2f, 1.0),
             tab_hover: srgb(0x26272c, 1.0),
             tab_text: srgb(0xe6e6ea, 1.0),
@@ -85,6 +89,7 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             window_bg: srgb(0xfaf9f6, 1.0),
+            pane_inactive_bg: srgb(0xf2f1ec, 1.0),
             tabbar_line: srgb(0xd2d0ca, 1.0),
             tab_hover: srgb(0xf3f2ee, 1.0),
             tab_text: srgb(0x2b2b31, 1.0),
