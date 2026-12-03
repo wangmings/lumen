@@ -15,6 +15,9 @@ memmap2 = "0.9"
 # Only build the backend needed on macOS; other platforms keep all defaults.
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = { version = "0.3", features = ["NSMenu", "NSMenuItem", "NSImage", "NSResponder", "NSApplication", "NSEvent", "NSView", "NSWindow"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 wgpu = "30"

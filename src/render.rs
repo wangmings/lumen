@@ -90,6 +90,23 @@ pub struct Renderer {
     height: u32,
 }
 
+fn instance_buffer<T: bytemuck::Pod>(
+    device: &wgpu::Device,
+    label: &str,
+    data: &[T],
+) -> Option<wgpu::Buffer> {
+    if data.is_empty() {
+        return None;
+    }
+    Some(
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(data),
+            usage: wgpu::BufferUsages::VERTEX,
+        }),
+    )
+}
+
 impl Renderer {
     pub fn new(window: Arc<Window>) -> Self {
         let instance = wgpu::Instance::default();
@@ -178,7 +195,6 @@ impl Renderer {
             label: Some("post-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/post.wgsl").into()),
         });
-
         let rect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rect-layout"),
             bind_group_layouts: &[Some(&screen_layout)],
@@ -365,6 +381,7 @@ impl Renderer {
                 },
             ],
         });
+
         let post_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post-layout"),
             bind_group_layouts: &[Some(&post_layout)],
@@ -532,9 +549,15 @@ impl Renderer {
         bg: [f32; 4],
         rects: &[RectInstance],
         texts: &[TextInstance],
+        overlay_rects: &[RectInstance],
+        overlay_texts: &[TextInstance],
         post: PostParams,
     ) {
-        if rects.is_empty() && texts.is_empty() {
+        if rects.is_empty()
+            && texts.is_empty()
+            && overlay_rects.is_empty()
+            && overlay_texts.is_empty()
+        {
             return;
         }
         let (Some(scene_view), Some(post_bg)) = (&self.scene_view, &self.post_bg) else {
@@ -553,30 +576,12 @@ impl Renderer {
             }),
         );
 
-        let rect_buf = if rects.is_empty() {
-            None
-        } else {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("rect-instances"),
-                        contents: bytemuck::cast_slice(rects),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        };
-        let text_buf = if texts.is_empty() {
-            None
-        } else {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("text-instances"),
-                        contents: bytemuck::cast_slice(texts),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        };
+        let rect_buf = instance_buffer(&self.device, "rect-instances", rects);
+        let text_buf = instance_buffer(&self.device, "text-instances", texts);
+        let overlay_rect_buf =
+            instance_buffer(&self.device, "overlay-rect-instances", overlay_rects);
+        let overlay_text_buf =
+            instance_buffer(&self.device, "overlay-text-instances", overlay_texts);
 
         let (frame, suboptimal) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => (f, false),
@@ -629,6 +634,20 @@ impl Renderer {
                 pass.set_bind_group(0, &self.atlas_bg, &[]);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..6, 0..texts.len() as u32);
+            }
+            // Overlays (menus, toasts) are drawn after the terminal text so
+            // they stay opaque on top of everything behind them.
+            if let Some(buf) = &overlay_rect_buf {
+                pass.set_pipeline(&self.rect_pipeline);
+                pass.set_bind_group(0, &self.screen_bg, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..6, 0..overlay_rects.len() as u32);
+            }
+            if let Some(buf) = &overlay_text_buf {
+                pass.set_pipeline(&self.text_pipeline);
+                pass.set_bind_group(0, &self.atlas_bg, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..6, 0..overlay_texts.len() as u32);
             }
         }
 

@@ -3,6 +3,8 @@
 
 mod font;
 mod input;
+#[cfg(target_os = "macos")]
+mod native_menu;
 mod render;
 mod session;
 mod terminal;
@@ -42,6 +44,7 @@ const TAB_CLOSE_RIGHT: f32 = 12.0;
 pub enum Msg {
     Data(u64, Vec<u8>),
     Exited(u64),
+    MenuAction(MenuAction),
 }
 
 /// Lucide glyphs embedded from `assets/fonts/lucide.ttf`.
@@ -373,6 +376,43 @@ struct SidebarDrag {
     start_width: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Copy,
+    Paste,
+    SplitRow,
+    SplitColumn,
+    Autofill,
+}
+
+struct MenuEntry {
+    action: MenuAction,
+    label: &'static str,
+}
+
+const MENU_ITEMS: [MenuEntry; 5] = [
+    MenuEntry {
+        action: MenuAction::Copy,
+        label: "复制",
+    },
+    MenuEntry {
+        action: MenuAction::Paste,
+        label: "粘贴",
+    },
+    MenuEntry {
+        action: MenuAction::SplitRow,
+        label: "水平拆分",
+    },
+    MenuEntry {
+        action: MenuAction::SplitColumn,
+        label: "垂直拆分",
+    },
+    MenuEntry {
+        action: MenuAction::Autofill,
+        label: "自动填充",
+    },
+];
+
 #[derive(Clone, Copy)]
 struct PaneDrag {
     key: u64,
@@ -440,6 +480,8 @@ struct Lumen {
 
 impl Lumen {
     fn new(proxy: EventLoopProxy<Msg>) -> Self {
+        #[cfg(target_os = "macos")]
+        native_menu::set_proxy(proxy.clone());
         Self {
             proxy,
             window: None,
@@ -1250,6 +1292,19 @@ impl Lumen {
                     }
                 }
             }
+            if let PhysicalKey::Code(code) = event.physical_key {
+                if code == KeyCode::KeyD {
+                    let dir = if mods.shift_key() {
+                        SplitDir::Rows
+                    } else {
+                        SplitDir::Columns
+                    };
+                    if let Some(pid) = self.focused_pane_id() {
+                        self.split_pane(dir, pid);
+                    }
+                    return;
+                }
+            }
             if let Some(NamedKey::Tab) = named {
                 if mods.shift_key() {
                     self.cycle_tab(-1);
@@ -1278,19 +1333,7 @@ impl Lumen {
                     return;
                 }
                 Some("v") | Some("V") => {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        if let Ok(text) = cb.get_text() {
-                            let bracketed = self
-                                .focused_tab()
-                                .map(|t| t.session.bracketed_paste())
-                                .unwrap_or(false);
-                            let payload = input::paste_payload(&text, bracketed);
-                            self.reset_scroll();
-                            if let Some(tab) = self.focused_tab_mut() {
-                                tab.session.write(&payload);
-                            }
-                        }
-                    }
+                    self.paste_clipboard();
                     return;
                 }
                 Some(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_digit() => {
@@ -1356,6 +1399,8 @@ impl Lumen {
         let s = layout.s;
         let mut rects: Vec<RectInstance> = Vec::with_capacity(256);
         let mut texts: Vec<TextInstance> = Vec::with_capacity(512);
+        let mut over_rects: Vec<RectInstance> = Vec::new();
+        let mut over_texts: Vec<TextInstance> = Vec::new();
 
         let solid = |r: [f32; 4], c: [f32; 4]| RectInstance {
             rect: r,
@@ -2102,12 +2147,12 @@ impl Lumen {
                 let hh = 28.0 * s;
                 let hx = layout.center_x + layout.center_w - hw - 18.0 * s;
                 let hy = layout.h - hh - 16.0 * s;
-                rects.push(round([hx, hy, hw, hh], self.theme.hud_bg, 8.0 * s));
+                over_rects.push(round([hx, hy, hw, hh], self.theme.hud_bg, 8.0 * s));
                 let base = hy
                     + (hh + self.font.ui_ascent_at(hud_px) - self.font.ui_descent_at(hud_px)) * 0.5;
                 push_text(
                     &mut self.font,
-                    &mut texts,
+                    &mut over_texts,
                     0,
                     t,
                     (hx + pad).round(),
@@ -2121,7 +2166,14 @@ impl Lumen {
         let uploads = self.font.take_uploads();
         if let Some(r) = self.renderer.as_mut() {
             r.upload_glyphs(uploads);
-            r.render(self.theme.window_bg, &rects, &texts, self.post);
+            r.render(
+                self.theme.window_bg,
+                &rects,
+                &texts,
+                &over_rects,
+                &over_texts,
+                self.post,
+            );
         }
         self.hover_hit(layout);
     }
@@ -2492,49 +2544,166 @@ impl Lumen {
         }
     }
 
-    fn copy_selection(&mut self) {
-        let Some(sel) = self.selection else {
-            return;
-        };
+    fn selected_text(&mut self) -> Option<String> {
+        let sel = self.selection?;
         if self.sel_session == 0 {
-            return;
+            return None;
         }
         let (a, b) = if sel.start <= sel.end {
             (sel.start, sel.end)
         } else {
             (sel.end, sel.start)
         };
-        let Some(ptab) = self.root.tab_mut(self.sel_session) else {
-            return;
-        };
-        let text = {
-            let snap = ptab.session.terminal.snapshot();
-            let cols = snap.cols;
-            let rows = snap.rows;
-            let mut out = String::new();
-            for r in a.0..=b.0.min(rows.saturating_sub(1)) {
-                let c0 = if r == a.0 { a.1 } else { 0 };
-                let c1 = if r == b.0 {
-                    b.1.min(cols.saturating_sub(1))
-                } else {
-                    cols.saturating_sub(1)
-                };
-                let mut line = String::new();
-                for c in c0..=c1.min(cols.saturating_sub(1)) {
-                    let cell = &snap.cells[(r as usize) * (cols as usize) + c as usize];
-                    line.push_str(&cell.text);
-                }
-                out.push_str(line.trim_end());
-                if r != b.0 {
-                    out.push('\n');
-                }
+        let ptab = self.root.tab_mut(self.sel_session)?;
+        let snap = ptab.session.terminal.snapshot();
+        let cols = snap.cols;
+        let rows = snap.rows;
+        let mut out = String::new();
+        for r in a.0..=b.0.min(rows.saturating_sub(1)) {
+            let c0 = if r == a.0 { a.1 } else { 0 };
+            let c1 = if r == b.0 {
+                b.1.min(cols.saturating_sub(1))
+            } else {
+                cols.saturating_sub(1)
+            };
+            let mut line = String::new();
+            for c in c0..=c1.min(cols.saturating_sub(1)) {
+                let cell = &snap.cells[(r as usize) * (cols as usize) + c as usize];
+                line.push_str(&cell.text);
             }
-            out
-        };
-        if !text.is_empty() {
+            out.push_str(line.trim_end());
+            if r != b.0 {
+                out.push('\n');
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        if let Some(text) = self.selected_text() {
             if let Ok(mut cb) = arboard::Clipboard::new() {
                 let _ = cb.set_text(text);
             }
+        }
+    }
+
+    fn hud_text(&mut self, text: impl Into<String>, ms: u64) {
+        self.hud = Some((text.into(), Instant::now() + Duration::from_millis(ms)));
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn current_input_text(&mut self) -> Option<(String, u64)> {
+        let tab = self.focused_tab_mut()?;
+        let id = tab.id;
+        let input_start = tab.session.terminal.input_start()?;
+        let snap = tab.session.terminal.snapshot();
+        let (ccol, crow) = snap.cursor?;
+        let (scol, srow) = input_start;
+        if (srow, scol) > (crow, ccol) {
+            return None;
+        }
+        let cols = snap.cols as usize;
+        let mut out = String::new();
+        for r in srow..=crow {
+            let c0 = if r == srow { scol as usize } else { 0 };
+            let c1 = if r == crow {
+                ccol as usize
+            } else {
+                cols.saturating_sub(1)
+            };
+            for c in c0..c1.min(cols.saturating_sub(1)) {
+                out.push_str(&snap.cells[r as usize * cols + c].text);
+            }
+        }
+        Some((out, id))
+    }
+
+    fn autofill_command(&mut self) {
+        let Some((input, _)) = self.current_input_text() else {
+            self.hud_text("没有可填充的输入", 1600);
+            return;
+        };
+        let history = zsh_history_commands();
+        let candidate = if input.trim().is_empty() {
+            history.last().cloned()
+        } else {
+            history
+                .iter()
+                .rev()
+                .find(|cmd| cmd.starts_with(&input) && cmd.len() > input.len())
+                .cloned()
+        };
+        let Some(cmd) = candidate else {
+            self.hud_text("没有匹配的历史命令", 1600);
+            return;
+        };
+        let suffix = &cmd[input.len()..];
+        if let Some(tab) = self.focused_tab_mut() {
+            tab.session.write(suffix.as_bytes());
+        }
+        let mut label = cmd.clone();
+        if label.chars().count() > 40 {
+            label = label.chars().take(40).collect::<String>() + "…";
+        }
+        self.hud_text(format!("自动填充: {label}"), 2000);
+    }
+
+    fn paste_clipboard(&mut self) {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(text) = cb.get_text() {
+                let bracketed = self
+                    .focused_tab()
+                    .map(|t| t.session.bracketed_paste())
+                    .unwrap_or(false);
+                let payload = input::paste_payload(&text, bracketed);
+                self.reset_scroll();
+                if let Some(tab) = self.focused_tab_mut() {
+                    tab.session.write(&payload);
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn on_right_click(&mut self) {
+        let layout = self.layout();
+        let mx = self.mouse.x as f32;
+        let my = self.mouse.y as f32;
+        if let Some(geom) = layout
+            .panes
+            .iter()
+            .find(|g| mx >= g.x && mx <= g.x + g.w && my >= g.y && my <= g.y + g.h)
+            .copied()
+        {
+            self.focus_pane(geom.id);
+        }
+        #[cfg(target_os = "macos")]
+        native_menu::show(self.selection.is_some());
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::Copy => self.copy_selection(),
+            MenuAction::Paste => self.paste_clipboard(),
+            MenuAction::SplitRow => {
+                if let Some(pid) = self.focused_pane_id() {
+                    self.split_pane(SplitDir::Rows, pid);
+                }
+            }
+            MenuAction::SplitColumn => {
+                if let Some(pid) = self.focused_pane_id() {
+                    self.split_pane(SplitDir::Columns, pid);
+                }
+            }
+            MenuAction::Autofill => self.autofill_command(),
         }
     }
 
@@ -3220,6 +3389,13 @@ impl ApplicationHandler<Msg> for Lumen {
                 self.on_click(event_loop);
             }
             WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                self.on_right_click();
+            }
+            WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
@@ -3319,6 +3495,7 @@ impl ApplicationHandler<Msg> for Lumen {
                     self.pty_redraw_cap = Some(now + Duration::from_millis(250));
                 }
             }
+            Msg::MenuAction(action) => self.run_menu_action(action),
             Msg::Exited(id) => {
                 // A tab's shell exited: drop that tab, or its pane when it was
                 // the last tab in the pane.
@@ -3386,6 +3563,28 @@ impl ApplicationHandler<Msg> for Lumen {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
+}
+
+fn zsh_history_commands() -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let path = std::path::Path::new(&home).join(".zsh_history");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cmd = if let Some(rest) = line.strip_prefix(": ") {
+            rest.split_once(';').map(|(_, c)| c).unwrap_or("")
+        } else {
+            line
+        };
+        if !cmd.trim().is_empty() {
+            out.push(cmd.to_string());
+        }
+    }
+    out
 }
 
 /// Characters that occupy two terminal cells, used while advancing the IME
