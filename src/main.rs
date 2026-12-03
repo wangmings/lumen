@@ -794,12 +794,15 @@ impl Lumen {
             [0.0, 0.0, header_w, layout.content_top],
             self.theme.sidebar_bg,
         ));
+        // The first-row separator spans the whole window; the tab-row
+        // separator stays in the centre pane so it never cuts through the
+        // sidebar content.
         rects.push(solid(
             [0.0, layout.breadcrumb_h - s, header_w, s],
             self.theme.tabbar_line,
         ));
         rects.push(solid(
-            [0.0, layout.content_top - s, header_w, s],
+            [layout.center_x, layout.content_top - s, layout.center_w, s],
             self.theme.tabbar_line,
         ));
         if layout.left_w > 0.0 {
@@ -887,7 +890,7 @@ impl Lumen {
                 if g.w > 0.0 {
                     texts.push(TextInstance {
                         rect: [
-                            (layout.pad_l - g.left).round(),
+                            layout.pad_l.round(),
                             (crumb_y + (16.0 * s - g.h) * 0.5).round(),
                             g.w,
                             g.h,
@@ -1052,11 +1055,9 @@ impl Lumen {
             let color = self.theme.tab_text;
             if let Some(g) = self.font.icon(Icon::Terminal.ch(), (15.0 * s).round()) {
                 if g.w > 0.0 {
-                    let icon_box = 22.0 * s;
-                    let ix = x + 8.0 * s;
                     texts.push(TextInstance {
                         rect: [
-                            (ix + (icon_box - g.w) * 0.5).round(),
+                            (x + 8.0 * s).round(),
                             (pill_y + (pill_h - g.h) * 0.5).round(),
                             g.w,
                             g.h,
