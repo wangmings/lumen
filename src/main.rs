@@ -32,6 +32,9 @@ const BREADCRUMB_H: f32 = 26.0;
 const TAB_H: f32 = 26.0;
 const LEFT_W: f32 = 240.0;
 const RIGHT_W: f32 = 280.0;
+/// Workspace card metrics (logical points).
+const WORKSPACE_CARD_H: f32 = 68.0;
+const WORKSPACE_GAP: f32 = 8.0;
 const TRAFFIC_W: f32 = 70.0;
 const ICON_BTN: f32 = 22.0;
 const SCROLLBAR_W: f32 = 7.0;
@@ -1733,7 +1736,7 @@ impl Lumen {
         if layout.left_w > 0.0 {
             let margin = 8.0 * s;
             let card_w = (layout.left_w - margin * 2.0).max(1.0);
-            let card_h = 84.0 * s;
+            let card_h = WORKSPACE_CARD_H * s;
             let gap = 8.0 * s;
             let title_px = (15.0 * s).round();
             let project_px = (13.0 * s).round();
@@ -1799,7 +1802,7 @@ impl Lumen {
 
                 // Agent avatar.
                 let ax = margin + 12.0 * s;
-                let ay = y + 12.0 * s;
+                let ay = y + (WORKSPACE_CARD_H * s - avatar) * 0.5;
                 let avatar_visible = ay >= top;
                 let (avatar_bg, icon, icon_color) = match kind {
                     AgentKind::Claude => {
@@ -1821,7 +1824,7 @@ impl Lumen {
 
                 let tx = ax + avatar + 10.0 * s;
                 let text_x = tx;
-                let title_base = y + 16.0 * s + self.font.ui_ascent_at(title_px);
+                let title_base = y + 8.0 * s + self.font.ui_ascent_at(title_px);
                 let title =
                     self.fit_label(&title_text, title_px, margin + card_w - 12.0 * s - text_x);
                 push_text(
@@ -1834,7 +1837,7 @@ impl Lumen {
                     title_px,
                     text,
                 );
-                let project_base = y + 40.0 * s + self.font.ui_ascent_at(project_px);
+                let project_base = y + 31.0 * s + self.font.ui_ascent_at(project_px);
                 let project_x = tx;
                 let project = self.fit_label(
                     &project_text,
@@ -1852,11 +1855,11 @@ impl Lumen {
                     text_dim,
                 );
 
-                let branch_base = y + 58.0 * s + self.font.ui_ascent_at(small_px);
+                let branch_base = y + 49.0 * s + self.font.ui_ascent_at(small_px);
                 self.push_icon(
                     &mut texts,
                     Icon::GitBranch,
-                    [tx, y + 57.0 * s, 9.0 * s, 18.0 * s],
+                    [tx, y + 48.0 * s, 9.0 * s, 18.0 * s],
                     (9.0 * s).round(),
                     text_dim,
                 );
@@ -1875,7 +1878,7 @@ impl Lumen {
                 );
 
                 // Close affordance: only on the active or hovered card.
-                if (selected || hovered) && y + 10.0 * s >= top {
+                if (selected || hovered) && y + 9.0 * s >= top {
                     let close = workspace_close_rect(margin, card_w, y, s);
                     if self.workspace_close_hover == Some(i) {
                         rects.push(round(close, self.theme.tab_hover, 5.0 * s));
@@ -2964,7 +2967,7 @@ impl Lumen {
             }
         }
 
-        let card_h = 84.0 * s;
+        let card_h = WORKSPACE_CARD_H * s;
         let gap = 8.0 * s;
         let margin = 8.0 * s;
         let card_w = layout.left_w - margin * 2.0;
@@ -2993,7 +2996,7 @@ impl Lumen {
         }
         let workspace_scrollbar_hover = if layout.left_w > 0.0 {
             let (top, viewport, _, max) = self.workspace_list_metrics(&layout);
-            let slot = 92.0 * s;
+            let slot = (WORKSPACE_CARD_H + WORKSPACE_GAP) * s;
             (max / slot).floor() * slot > 0.0
                 && mx >= layout.left_w - 18.0 * s
                 && mx <= layout.left_w
@@ -3169,8 +3172,8 @@ impl Lumen {
     fn workspace_list_metrics(&self, layout: &Layout) -> (f32, f32, f32, f32) {
         let s = layout.s;
         let top = layout.breadcrumb_h + 8.0 * s;
-        let slot = 92.0 * s;
-        let gap = 8.0 * s;
+        let slot = (WORKSPACE_CARD_H + WORKSPACE_GAP) * s;
+        let gap = WORKSPACE_GAP * s;
         let viewport = (layout.h - 8.0 * s - top).max(1.0);
         let content = (self.workspace_cards.len() as f32 * slot - gap).max(0.0);
         (top, viewport, content, (content - viewport).max(0.0))
@@ -3821,7 +3824,7 @@ impl Lumen {
         }
 
         if layout.left_w > 0.0 && mx < layout.left_w {
-            let card_h = 84.0 * layout.s;
+            let card_h = WORKSPACE_CARD_H * layout.s;
             let gap = 8.0 * layout.s;
             let margin = 8.0 * layout.s;
             let card_w = layout.left_w - margin * 2.0;
@@ -3968,7 +3971,7 @@ impl Lumen {
         let my = self.mouse.y as f32;
         if layout.left_w > 0.0 && mx < layout.left_w {
             let (_, _, _, max) = self.workspace_list_metrics(&layout);
-            let slot = 92.0 * s;
+            let slot = (WORKSPACE_CARD_H + WORKSPACE_GAP) * s;
             if max > 0.0 {
                 let delta_px = match delta {
                     MouseScrollDelta::LineDelta(x, y) => {
@@ -4733,7 +4736,7 @@ impl ApplicationHandler<Msg> for Lumen {
 }
 
 fn workspace_close_rect(margin: f32, card_w: f32, y: f32, s: f32) -> [f32; 4] {
-    [margin + card_w - 26.0 * s, y + 10.0 * s, 22.0 * s, 18.0 * s]
+    [margin + card_w - 26.0 * s, y + 9.0 * s, 22.0 * s, 18.0 * s]
 }
 
 fn right_list_top(tab: usize, s: f32, breadcrumb_h: f32) -> f32 {
