@@ -3512,14 +3512,23 @@ impl Lumen {
         let layout = self.layout();
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
-        if let Some(geom) = layout
+
+        // The context menu belongs to the terminal content only: panes all
+        // live in the center column, so the tab row and the sidebars are
+        // excluded here.
+        let Some(geom) = layout
             .panes
             .iter()
             .find(|g| mx >= g.x && mx <= g.x + g.w && my >= g.y && my <= g.y + g.h)
             .copied()
-        {
-            self.focus_pane(geom.id);
+        else {
+            return;
+        };
+        if my < geom.y + geom.pad_t {
+            return;
         }
+
+        self.focus_pane(geom.id);
         #[cfg(target_os = "macos")]
         native_menu::show(self.selection.is_some());
     }
