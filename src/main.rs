@@ -1030,7 +1030,11 @@ impl Lumen {
     /// Close the active tab of the focused pane.
     fn close_active(&mut self, el: &ActiveEventLoop) {
         let Some(pid) = self.focused_pane_id() else {
-            self.request_exit(el);
+            if self.workspaces.len() > 1 {
+                self.close_workspace(self.workspace_selected, el);
+            } else {
+                self.request_exit(el);
+            }
             return;
         };
         let idx = self
@@ -1097,7 +1101,14 @@ impl Lumen {
             }
             None => {
                 self.root = PaneNode::Empty;
-                self.request_exit(el);
+                // The workspace just lost its last terminal. Only quit when
+                // it is the only workspace; otherwise close its card and
+                // switch to a neighbour.
+                if self.workspaces.len() > 1 {
+                    self.close_workspace(self.workspace_selected, el);
+                } else {
+                    self.request_exit(el);
+                }
             }
         }
     }
