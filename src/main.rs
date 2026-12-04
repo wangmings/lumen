@@ -82,6 +82,11 @@ enum Icon {
     Sun,
     Hexagon,
     GitBranch,
+    Calendar,
+    Users,
+    Clock,
+    ChevronDown,
+    ChevronRight,
 }
 
 impl Icon {
@@ -108,6 +113,11 @@ impl Icon {
             Icon::Sun => '\u{e178}',
             Icon::Hexagon => '\u{e0f3}',
             Icon::GitBranch => '\u{e0e2}',
+            Icon::Calendar => '\u{e063}',
+            Icon::Users => '\u{e1a4}',
+            Icon::Clock => '\u{e087}',
+            Icon::ChevronDown => '\u{e06d}',
+            Icon::ChevronRight => '\u{e06f}',
         }
     }
 }
@@ -186,6 +196,8 @@ pub struct VaultRow {
     pub kind: String,
     pub title: String,
     pub project: String,
+    pub folder: String,
+    pub branch: String,
     pub session: String,
     pub modified: u64,
 }
@@ -208,11 +220,50 @@ struct FindPanel {
     generation: u64,
 }
 
+#[derive(Clone, Copy)]
+enum VaultGroupIcon {
+    Date,
+    Folder,
+    Agent(Option<AgentIcon>),
+}
+
+enum VaultItem {
+    Group {
+        key: String,
+        label: String,
+        count: usize,
+        collapsed: bool,
+        icon: VaultGroupIcon,
+    },
+    Row {
+        row: usize,
+    },
+    More {
+        key: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaultMode {
+    Recent,
+    Folder,
+    Agent,
+}
+
 struct VaultPanel {
     rows: Vec<VaultRow>,
     scroll: f32,
     hover: Option<usize>,
     loading: bool,
+    mode: VaultMode,
+    query: String,
+    preedit: String,
+    focused: bool,
+    collapsed: std::collections::HashSet<String>,
+    visible: HashMap<String, usize>,
+    scrollbar: Option<ScrollbarGeom>,
+    scroll_drag: Option<ScrollDrag>,
+    last_scroll: Option<Instant>,
 }
 
 struct PaneTab {
@@ -477,6 +528,106 @@ struct ScrollDrag {
     grab: f32,
 }
 
+const SCROLLBAR_HIDE_DELAY: Duration = Duration::from_millis(500);
+/// Linear fade applied after the hide deadline.
+const SCROLLBAR_FADE: Duration = Duration::from_millis(220);
+
+fn scrollbar_alpha(dragging: bool, deadline: Option<Instant>) -> f32 {
+    if dragging {
+        return 1.0;
+    }
+    let Some(until) = deadline else {
+        return 0.0;
+    };
+    let now = Instant::now();
+    if now <= until {
+        return 1.0;
+    }
+    let elapsed = now.duration_since(until);
+    if elapsed >= SCROLLBAR_FADE {
+        0.0
+    } else {
+        1.0 - elapsed.as_secs_f32() / SCROLLBAR_FADE.as_secs_f32()
+    }
+}
+
+struct ScrollbarPaint {
+    right: f32,
+    track_y: f32,
+    track_h: f32,
+    /// Content size and viewport size in the same units (rows, pixels, ...).
+    total: f32,
+    visible: f32,
+    offset: f32,
+    opacity: f32,
+    s: f32,
+}
+
+/// Paint the shared scrollbar (7pt, flush right, bright thumb, no track) and
+/// return its geometry for hit testing.
+fn draw_scroll_thumb(
+    rects: &mut Vec<RectInstance>,
+    theme: &Theme,
+    p: ScrollbarPaint,
+) -> Option<ScrollbarGeom> {
+    let ScrollbarPaint {
+        right,
+        track_y,
+        track_h,
+        total,
+        visible,
+        offset,
+        opacity,
+        s,
+    } = p;
+    if total <= visible || visible <= 0.0 || track_h <= 0.0 || opacity <= 0.0 {
+        return None;
+    }
+    let mut color = theme.scrollbar_thumb_hover;
+    color[3] *= opacity.clamp(0.0, 1.0);
+    let bar_w = (SCROLLBAR_W * s).max(4.0);
+    let thumb_h = (track_h * visible / total).clamp(24.0 * s, track_h);
+    let frac = (offset / (total - visible).max(1.0)).clamp(0.0, 1.0);
+    let thumb_y = track_y + (track_h - thumb_h) * frac;
+    rects.push(RectInstance {
+        rect: [right - bar_w, thumb_y, bar_w, thumb_h],
+        color,
+        params: [bar_w * 0.5, 0.0, 0.0, 0.0],
+        border_color: [0.0; 4],
+    });
+    Some(ScrollbarGeom {
+        track_y,
+        track_h,
+        thumb_y,
+        thumb_h,
+        total,
+        visible,
+    })
+}
+
+fn scrollbar_grab(g: &ScrollbarGeom, right: f32, x: f32, y: f32, s: f32) -> Option<(f32, bool)> {
+    if x < right - 16.0 * s || x > right || y < g.track_y || y > g.track_y + g.track_h {
+        return None;
+    }
+    let on_thumb = y >= g.thumb_y && y <= g.thumb_y + g.thumb_h;
+    let grab = if on_thumb {
+        y - g.thumb_y
+    } else {
+        g.thumb_h * 0.5
+    };
+    Some((grab, on_thumb))
+}
+
+fn scrollbar_offset_for(g: &ScrollbarGeom, y: f32, grab: f32) -> f32 {
+    let max = (g.total - g.visible).max(0.0);
+    if max <= 0.0 {
+        return 0.0;
+    }
+    let travel = (g.track_h - g.thumb_h).max(1.0);
+    let top = (y - g.track_y - grab).clamp(0.0, travel);
+    top / travel * max
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     Left,
@@ -566,7 +717,6 @@ struct Lumen {
     workspace_scrollbar: Option<ScrollbarGeom>,
     workspace_scroll_drag: Option<ScrollDrag>,
     workspace_last_click: Option<(Instant, f32, f32)>,
-    workspace_scrollbar_hover: bool,
     workspace_scrollbar_visible_until: Option<Instant>,
     files_panel: FilesPanel,
     find_panel: FindPanel,
@@ -658,7 +808,6 @@ impl Lumen {
             workspace_scrollbar: None,
             workspace_scroll_drag: None,
             workspace_last_click: None,
-            workspace_scrollbar_hover: false,
             workspace_scrollbar_visible_until: None,
             files_panel: {
                 let dir = home_dir();
@@ -685,6 +834,15 @@ impl Lumen {
                 scroll: 0.0,
                 hover: None,
                 loading: false,
+                mode: VaultMode::Recent,
+                query: String::new(),
+                preedit: String::new(),
+                focused: false,
+                collapsed: std::collections::HashSet::new(),
+                visible: HashMap::new(),
+                scrollbar: None,
+                scroll_drag: None,
+                last_scroll: None,
             },
             mouse: PhysicalPosition::new(0.0, 0.0),
             chip_hover: None,
@@ -1449,6 +1607,7 @@ impl Lumen {
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => {
                     self.find_panel.focused = false;
+                    self.vault_panel.focused = false;
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -1470,6 +1629,44 @@ impl Lumen {
                     if !filtered.is_empty() {
                         self.find_panel.query.push_str(&filtered);
                         self.start_find();
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        if self.vault_panel.focused {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.vault_panel.focused = false;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.vault_panel.query.pop();
+                    self.vault_panel.scroll = 0.0;
+                    self.cursor_on = true;
+                    self.blink_at = Instant::now() + Duration::from_millis(530);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            if !self.mods.super_key() && !self.mods.control_key() {
+                if let Some(text) = &event.text {
+                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !filtered.is_empty() {
+                        self.vault_panel.query.push_str(&filtered);
+                        self.vault_panel.scroll = 0.0;
+                        self.cursor_on = true;
+                        self.blink_at = Instant::now() + Duration::from_millis(530);
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }
@@ -2030,45 +2227,27 @@ impl Lumen {
             // Clip card text/icon glyphs to the list viewport.
             clip_texts_rect(&mut texts, text_start, 0.0, top, layout.left_w, layout.h);
 
-            // Card list scrollbar: same behaviour as the terminal one, shown
-            // while hovering, dragging or recently scrolled.
-            let interactive =
-                self.workspace_scrollbar_hover || self.workspace_scroll_drag.is_some();
-            let active = interactive
-                || self
-                    .workspace_scrollbar_visible_until
-                    .is_some_and(|until| until > Instant::now());
-            if max_scroll > 0.0 && active {
-                // Fixed width: hovering only changes the thumb colour.
-                let bar_w = (4.0 * s).max(3.0);
-                // Flush with the sidebar's right edge, like the terminal bar.
-                let bar_x = layout.left_w - bar_w;
-                let track_y = top;
-                let thumb_h = (viewport * viewport / content).clamp(24.0 * s, viewport);
-                let frac = (self.workspace_scroll / max_scroll).clamp(0.0, 1.0);
-                let thumb_y = track_y + (viewport - thumb_h) * frac;
-                rects.push(round(
-                    [bar_x, track_y, bar_w, viewport],
-                    self.theme.scrollbar_track,
-                    bar_w * 0.5,
-                ));
-                rects.push(round(
-                    [bar_x, thumb_y, bar_w, thumb_h],
-                    if interactive {
-                        self.theme.scrollbar_thumb_hover
-                    } else {
-                        self.theme.scrollbar_thumb
+            // Card list scrollbar: fixed width, no track, bright thumb, and
+            // only visible while scrolling/dragging.
+            let scroll_alpha = scrollbar_alpha(
+                self.workspace_scroll_drag.is_some(),
+                self.workspace_scrollbar_visible_until,
+            );
+            if max_scroll > 0.0 && scroll_alpha > 0.0 {
+                self.workspace_scrollbar = draw_scroll_thumb(
+                    &mut rects,
+                    &self.theme,
+                    ScrollbarPaint {
+                        right: layout.left_w,
+                        track_y: top,
+                        track_h: viewport,
+                        total: content,
+                        visible: viewport,
+                        offset: self.workspace_scroll,
+                        opacity: scroll_alpha,
+                        s,
                     },
-                    bar_w * 0.5,
-                ));
-                self.workspace_scrollbar = Some(ScrollbarGeom {
-                    track_y,
-                    track_h: viewport,
-                    thumb_y,
-                    thumb_h,
-                    total: content,
-                    visible: viewport,
-                });
+                );
             } else {
                 self.workspace_scrollbar = None;
             }
@@ -2467,50 +2646,23 @@ impl Lumen {
             let total = snap.scroll.total as f32;
             let visible = snap.scroll.len as f32;
             self.scrollbar_needed = total > visible && visible > 0.0;
-            let scroll_active = self.scrollbar_hover
-                || self.scroll_drag.is_some()
-                || self
-                    .scrollbar_visible_until
-                    .is_some_and(|until| until > Instant::now());
-            if total > visible && visible > 0.0 && scroll_active {
-                let track_y = geom.y + geom.pad_t;
-                let track_h = geom.rows as f32 * geom.cell_h;
-                let thumb_h = (track_h * visible / total).clamp(18.0 * s, track_h);
-                let max_offset = (total - visible).max(1.0);
-                let frac = (snap.scroll.offset as f32 / max_offset).clamp(0.0, 1.0);
-                let thumb_y = track_y + (track_h - thumb_h) * frac;
-
-                // Keep the right edge fixed and grow leftwards on hover/drag.
-                let interactive = self.scrollbar_hover || self.scroll_drag.is_some();
-                let bar_w = if interactive {
-                    SCROLLBAR_W_MAX * s
-                } else {
-                    SCROLLBAR_W * s
-                };
-                let bar_x = geom.right() - bar_w;
-                let thumb_color = if interactive {
-                    self.theme.scrollbar_thumb_hover
-                } else {
-                    self.theme.scrollbar_thumb
-                };
-                rects.push(round(
-                    [bar_x, track_y, bar_w, track_h],
-                    self.theme.scrollbar_track,
-                    bar_w * 0.5,
-                ));
-                rects.push(round(
-                    [bar_x, thumb_y, bar_w, thumb_h],
-                    thumb_color,
-                    bar_w * 0.5,
-                ));
-                sb_geom = Some(ScrollbarGeom {
-                    track_y,
-                    track_h,
-                    thumb_y,
-                    thumb_h,
-                    total,
-                    visible,
-                });
+            let scroll_alpha =
+                scrollbar_alpha(self.scroll_drag.is_some(), self.scrollbar_visible_until);
+            if total > visible && visible > 0.0 && scroll_alpha > 0.0 {
+                sb_geom = draw_scroll_thumb(
+                    &mut rects,
+                    &self.theme,
+                    ScrollbarPaint {
+                        right: geom.right(),
+                        track_y: geom.y + geom.pad_t,
+                        track_h: geom.rows as f32 * geom.cell_h,
+                        total,
+                        visible,
+                        offset: snap.scroll.offset as f32,
+                        opacity: scroll_alpha,
+                        s,
+                    },
+                );
             }
         }
         self.scrollbar = sb_geom;
@@ -2694,7 +2846,6 @@ impl Lumen {
         let bottom = layout.h - 8.0 * s;
         let field_y = layout.breadcrumb_h + 10.0 * s;
         let ascent = self.font.ui_ascent_at(px);
-        let small_ascent = self.font.ui_ascent_at(small);
         let round = |r: [f32; 4], c: [f32; 4], radius: f32| RectInstance {
             rect: r,
             color: c,
@@ -2952,29 +3103,148 @@ impl Lumen {
                 }
             }
             2 => {
-                // Sessions: local AI agent transcripts (Claude / Codex).
-                let header = format!("AI 会话 · {}", self.vault_panel.rows.len());
-                push_text(
-                    &mut self.font,
+                // Sessions: recent / folder / agent grouped browser.
+                let seg_y = layout.breadcrumb_h + 8.0 * s;
+                let seg_h = 27.0 * s;
+                let seg_gap = 3.0 * s;
+                let seg_w = (inner_w - seg_gap * 2.0) / 3.0;
+                rects.push(round(
+                    [inner_x, seg_y, inner_w, seg_h],
+                    self.theme.panel_input_bg,
+                    7.0 * s,
+                ));
+                let modes = [
+                    (VaultMode::Recent, Icon::Clock, "最近"),
+                    (VaultMode::Folder, Icon::FolderClosed, "文件夹"),
+                    (VaultMode::Agent, Icon::Users, "代理"),
+                ];
+                let seg_px = (12.5 * s).round();
+                for (i, (mode, icon, label)) in modes.iter().enumerate() {
+                    let bx = inner_x + i as f32 * (seg_w + seg_gap);
+                    let selected = self.vault_panel.mode == *mode;
+                    if selected {
+                        rects.push(round(
+                            [
+                                bx + seg_gap * 0.5,
+                                seg_y + 3.0 * s,
+                                seg_w - seg_gap,
+                                seg_h - 6.0 * s,
+                            ],
+                            self.theme.sidebar_item_hover,
+                            5.5 * s,
+                        ));
+                    }
+                    let fg = if selected { self.theme.tab_text } else { dim };
+                    self.push_icon(
+                        texts,
+                        *icon,
+                        [bx + 8.0 * s, seg_y, 14.0 * s, seg_h],
+                        seg_px,
+                        fg,
+                    );
+                    let base = seg_y + (seg_h + ascent - self.font.ui_descent_at(px)) * 0.5;
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        label,
+                        (bx + 26.0 * s).round(),
+                        base.round(),
+                        px,
+                        fg,
+                    );
+                }
+
+                // Search field.
+                let search_y = seg_y + seg_h + 6.0 * s;
+                let search_h = 28.0 * s;
+                rects.push(round(
+                    [inner_x, search_y, inner_w, search_h],
+                    self.theme.panel_input_bg,
+                    7.0 * s,
+                ));
+                self.push_icon(
                     texts,
-                    0,
-                    &header,
-                    (inner_x + 2.0 * s).round(),
-                    (layout.breadcrumb_h + 10.0 * s + small_ascent).round(),
-                    small,
-                    dim,
+                    Icon::Search,
+                    [inner_x + 7.0 * s, search_y, 14.0 * s, search_h],
+                    (13.0 * s).round(),
+                    text_color,
                 );
-                let top = right_list_top(2, s, layout.breadcrumb_h);
-                let row_h = VAULT_ROW_H * s;
-                let count = self.vault_panel.rows.len();
-                let max_scroll = (count as f32 * row_h - (bottom - top)).max(0.0);
+                let text_x = inner_x + 28.0 * s;
+                let search_base =
+                    search_y + (search_h + ascent - self.font.ui_descent_at(px)) * 0.5;
+                let query = format!("{}{}", self.vault_panel.query, self.vault_panel.preedit);
+                if query.is_empty() {
+                    if !self.vault_panel.focused {
+                        push_text(
+                            &mut self.font,
+                            texts,
+                            0,
+                            "搜索会话…",
+                            text_x.round(),
+                            search_base.round(),
+                            px,
+                            dim,
+                        );
+                    }
+                    if self.vault_panel.focused && self.cursor_on {
+                        rects.push(RectInstance {
+                            rect: [
+                                text_x.round(),
+                                (search_y + 7.0 * s).round(),
+                                1.5 * s,
+                                14.0 * s,
+                            ],
+                            color: self.theme.sidebar_text,
+                            params: [0.0; 4],
+                            border_color: [0.0; 4],
+                        });
+                    }
+                } else {
+                    let label = self.fit_label(&query, px, inner_w - 40.0 * s);
+                    push_text(
+                        &mut self.font,
+                        texts,
+                        0,
+                        &label,
+                        text_x.round(),
+                        search_base.round(),
+                        px,
+                        text_color,
+                    );
+                    if self.vault_panel.focused && self.cursor_on {
+                        let cx = (text_x + self.font.text_width(&label, px) + s)
+                            .min(inner_x + inner_w - 28.0 * s);
+                        rects.push(RectInstance {
+                            rect: [cx.round(), (search_y + 7.0 * s).round(), 1.5 * s, 14.0 * s],
+                            color: self.theme.sidebar_text,
+                            params: [0.0; 4],
+                            border_color: [0.0; 4],
+                        });
+                    }
+                    self.push_icon(
+                        texts,
+                        Icon::X,
+                        [inner_x + inner_w - 22.0 * s, search_y, 14.0 * s, search_h],
+                        (12.0 * s).round(),
+                        dim,
+                    );
+                }
+
+                // Grouped list.
+                let top = search_y + search_h + 6.0 * s;
+                let items = self.vault_items();
+                let total: f32 = items.iter().map(|it| vault_item_height(it, s)).sum();
+                let max_scroll = (total - (bottom - top)).max(0.0);
                 self.vault_panel.scroll = self.vault_panel.scroll.clamp(0.0, max_scroll);
                 let scroll = self.vault_panel.scroll;
-                if count == 0 {
+                if items.is_empty() {
                     let msg = if self.vault_panel.loading {
                         "正在加载会话…"
-                    } else {
+                    } else if self.vault_panel.query.is_empty() {
                         "没有找到 AI 会话"
+                    } else {
+                        "没有匹配的会话"
                     };
                     push_text(
                         &mut self.font,
@@ -2987,88 +3257,256 @@ impl Lumen {
                         dim,
                     );
                 }
-                for i in 0..count {
-                    let (title, sub, kind) = {
-                        let row = &self.vault_panel.rows[i];
-                        (
-                            row.title.clone(),
-                            format!(
-                                "{} · {} · {}",
-                                row.kind,
-                                shorten_path(Path::new(&row.project)),
-                                relative_time(row.modified)
-                            ),
-                            row.kind.clone(),
-                        )
-                    };
-                    let y = top + i as f32 * row_h - scroll;
+                let text_start = texts.len();
+                let color_start = color_texts.len();
+                let mut y = top - scroll;
+                for (idx, item) in items.iter().enumerate() {
+                    let h = vault_item_height(item, s);
                     if y >= bottom {
                         break;
                     }
-                    if y + row_h <= top {
-                        continue;
-                    }
-                    if self.vault_panel.hover == Some(i) {
-                        let y0 = y.max(top - 2.0 * s);
-                        let y1 = (y + row_h).min(bottom + 2.0 * s);
-                        if y1 > y0 {
-                            rects.push(round(
-                                [inner_x, y0, inner_w, y1 - y0],
-                                self.theme.sidebar_item_hover,
-                                6.0 * s,
-                            ));
+                    if y + h > top {
+                        match item {
+                            VaultItem::Group {
+                                label,
+                                count,
+                                collapsed,
+                                icon,
+                                ..
+                            } => {
+                                // 8pt breathing room above each group.
+                                let gy = y + 8.0 * s;
+                                let gh = 28.0 * s;
+                                let cy = gy + gh * 0.5;
+                                match icon {
+                                    VaultGroupIcon::Agent(Some(agent)) => {
+                                        if let Some(g) =
+                                            self.font.image_glyph(agent.key(), agent.png())
+                                        {
+                                            let side = 15.0 * s;
+                                            color_texts.push(TextInstance {
+                                                rect: [
+                                                    (inner_x + 2.0 * s).round(),
+                                                    (cy - side * 0.5).round(),
+                                                    side,
+                                                    side,
+                                                ],
+                                                uv: g.uv,
+                                                color: [1.0; 4],
+                                            });
+                                        }
+                                    }
+                                    VaultGroupIcon::Agent(None) => {
+                                        self.push_icon(
+                                            texts,
+                                            Icon::Users,
+                                            [inner_x + 2.0 * s, gy, 15.0 * s, gh],
+                                            icon_px,
+                                            dim,
+                                        );
+                                    }
+                                    VaultGroupIcon::Folder => {
+                                        self.push_icon(
+                                            texts,
+                                            Icon::FolderClosed,
+                                            [inner_x + 4.0 * s, gy, 15.0 * s, gh],
+                                            icon_px,
+                                            dim,
+                                        );
+                                    }
+                                    VaultGroupIcon::Date => {
+                                        self.push_icon(
+                                            texts,
+                                            Icon::Calendar,
+                                            [inner_x + 4.0 * s, gy, 15.0 * s, gh],
+                                            icon_px,
+                                            dim,
+                                        );
+                                    }
+                                }
+                                let base = gy + (gh + ascent - self.font.ui_descent_at(px)) * 0.5;
+                                push_text(
+                                    &mut self.font,
+                                    texts,
+                                    0,
+                                    label,
+                                    (inner_x + 24.0 * s).round(),
+                                    base.round(),
+                                    px,
+                                    text_color,
+                                );
+                                let lw = self.font.text_width(label, px);
+                                push_text(
+                                    &mut self.font,
+                                    texts,
+                                    0,
+                                    &count.to_string(),
+                                    (inner_x + 30.0 * s + lw).round(),
+                                    base.round(),
+                                    small,
+                                    dim,
+                                );
+                                self.push_icon(
+                                    texts,
+                                    if *collapsed {
+                                        Icon::ChevronRight
+                                    } else {
+                                        Icon::ChevronDown
+                                    },
+                                    [inner_x + inner_w - 20.0 * s, gy, 14.0 * s, gh],
+                                    (12.0 * s).round(),
+                                    dim,
+                                );
+                            }
+                            VaultItem::Row { row } => {
+                                let (kind, title, folder, branch, modified) = {
+                                    let r = &self.vault_panel.rows[*row];
+                                    (
+                                        r.kind.clone(),
+                                        r.title.clone(),
+                                        r.folder.clone(),
+                                        r.branch.clone(),
+                                        r.modified,
+                                    )
+                                };
+                                if self.vault_panel.hover == Some(idx) {
+                                    let hy0 = y.max(top);
+                                    let hy1 = (y + h).min(bottom);
+                                    if hy1 > hy0 {
+                                        rects.push(round(
+                                            [inner_x, hy0, inner_w, hy1 - hy0],
+                                            self.theme.sidebar_item_hover,
+                                            6.0 * s,
+                                        ));
+                                    }
+                                }
+                                if let Some(agent) = agent_from_kind(&kind) {
+                                    if let Some(g) = self.font.image_glyph(agent.key(), agent.png())
+                                    {
+                                        let side = 16.0 * s;
+                                        color_texts.push(TextInstance {
+                                            rect: [
+                                                (inner_x + 10.0 * s).round(),
+                                                (y + 7.0 * s).round(),
+                                                side,
+                                                side,
+                                            ],
+                                            uv: g.uv,
+                                            color: [1.0; 4],
+                                        });
+                                    }
+                                }
+                                let time = relative_time(modified);
+                                let time_w = self.font.text_width(&time, small);
+                                push_text(
+                                    &mut self.font,
+                                    texts,
+                                    0,
+                                    &time,
+                                    (inner_x + inner_w - 8.0 * s - time_w).round(),
+                                    (y + 20.0 * s).round(),
+                                    small,
+                                    dim,
+                                );
+                                rects.push(round(
+                                    [
+                                        (inner_x + inner_w - 16.0 * s - time_w).round(),
+                                        (y + 16.0 * s).round(),
+                                        3.0 * s,
+                                        3.0 * s,
+                                    ],
+                                    dim,
+                                    1.5 * s,
+                                ));
+                                let title_w = (inner_w - 30.0 * s - 70.0 * s).max(10.0);
+                                let title = self.fit_label(&title, px, title_w);
+                                push_text(
+                                    &mut self.font,
+                                    texts,
+                                    0,
+                                    &title,
+                                    (inner_x + 30.0 * s).round(),
+                                    (y + 20.0 * s).round(),
+                                    px,
+                                    text_color,
+                                );
+                                let sub = if branch.is_empty() {
+                                    folder.clone()
+                                } else {
+                                    format!("{} · {}", folder, branch)
+                                };
+                                let sub = self.fit_label(&sub, small, inner_w - 38.0 * s);
+                                push_text(
+                                    &mut self.font,
+                                    texts,
+                                    0,
+                                    &sub,
+                                    (inner_x + 30.0 * s).round(),
+                                    (y + 36.0 * s).round(),
+                                    small,
+                                    dim,
+                                );
+                            }
+                            VaultItem::More { .. } => {
+                                if self.vault_panel.hover == Some(idx) {
+                                    let hy0 = y.max(top);
+                                    let hy1 = (y + h).min(bottom);
+                                    if hy1 > hy0 {
+                                        rects.push(round(
+                                            [inner_x, hy0, inner_w, hy1 - hy0],
+                                            self.theme.sidebar_item_hover,
+                                            6.0 * s,
+                                        ));
+                                    }
+                                }
+                                push_text(
+                                    &mut self.font,
+                                    texts,
+                                    0,
+                                    "显示更多",
+                                    (inner_x + 30.0 * s).round(),
+                                    (y + 16.0 * s).round(),
+                                    px,
+                                    dim,
+                                );
+                            }
                         }
                     }
-                    let start = texts.len();
-                    let mut drew_agent = false;
-                    if let Some(agent) = agent_from_kind(&kind) {
-                        if let Some(g) = self.font.image_glyph(agent.key(), agent.png()) {
-                            let side = 16.0 * s;
-                            color_texts.push(TextInstance {
-                                rect: [
-                                    (inner_x + 8.0 * s).round(),
-                                    (y + (row_h - side) * 0.5).round(),
-                                    side,
-                                    side,
-                                ],
-                                uv: g.uv,
-                                color: [1.0; 4],
-                            });
-                            drew_agent = true;
-                        }
-                    }
-                    if !drew_agent {
-                        self.push_icon(
-                            texts,
-                            Icon::Terminal,
-                            [inner_x + 8.0 * s, y, 16.0 * s, row_h],
-                            icon_px,
-                            text_color,
-                        );
-                    }
-                    let title = self.fit_label(&title, px, inner_w - 40.0 * s);
-                    push_text(
-                        &mut self.font,
-                        texts,
-                        0,
-                        &title,
-                        (inner_x + 30.0 * s).round(),
-                        (y + 24.0 * s).round(),
-                        px,
-                        text_color,
+                    y += h;
+                }
+                clip_texts_rect(texts, text_start, inner_x, top, inner_x + inner_w, bottom);
+                clip_texts_rect(
+                    color_texts,
+                    color_start,
+                    inner_x,
+                    top,
+                    inner_x + inner_w,
+                    bottom,
+                );
+
+                self.vault_panel.scrollbar = None;
+                let viewport = (bottom - top).max(1.0);
+                let scroll_alpha = scrollbar_alpha(
+                    self.vault_panel.scroll_drag.is_some(),
+                    self.vault_panel
+                        .last_scroll
+                        .map(|t| t + SCROLLBAR_HIDE_DELAY),
+                );
+                if scroll_alpha > 0.0 {
+                    self.vault_panel.scrollbar = draw_scroll_thumb(
+                        rects,
+                        &self.theme,
+                        ScrollbarPaint {
+                            right: right_x + layout.right_w,
+                            track_y: top,
+                            track_h: viewport,
+                            total,
+                            visible: viewport,
+                            offset: scroll,
+                            opacity: scroll_alpha,
+                            s,
+                        },
                     );
-                    let sub = self.fit_label(&sub, small, inner_w - 40.0 * s);
-                    push_text(
-                        &mut self.font,
-                        texts,
-                        0,
-                        &sub,
-                        (inner_x + 30.0 * s).round(),
-                        (y + 38.0 * s).round(),
-                        small,
-                        dim,
-                    );
-                    clip_texts_rect(texts, start, inner_x, top, inner_x + inner_w, bottom);
                 }
             }
             _ => {}
@@ -3137,21 +3575,34 @@ impl Lumen {
         if layout.right_w > 0.0 && mx >= layout.center_x + layout.center_w {
             let top = right_list_top(self.right_selected, s, layout.breadcrumb_h);
             if my >= top {
-                let row_h = right_row_height(self.right_selected, s);
-                let (scroll, count) = match self.right_selected {
-                    0 => (self.files_panel.scroll, self.files_panel.entries.len()),
-                    1 => (self.find_panel.scroll, self.find_panel.results.len()),
-                    2 => (self.vault_panel.scroll, self.vault_panel.rows.len()),
-                    _ => (0.0, 0),
-                };
-                let idx = ((my - top + scroll) / row_h).floor();
-                if idx >= 0.0 && (idx as usize) < count {
-                    let idx = idx as usize;
-                    match self.right_selected {
-                        0 => files_hover = Some(idx),
-                        1 => find_hover = Some(idx),
-                        2 => vault_hover = Some(idx),
-                        _ => {}
+                if self.right_selected == 2 {
+                    let items = self.vault_items();
+                    let mut y = top - self.vault_panel.scroll;
+                    for (idx, item) in items.iter().enumerate() {
+                        let h = vault_item_height(item, s);
+                        if my >= y && my < y + h {
+                            if matches!(item, VaultItem::Row { .. } | VaultItem::More { .. }) {
+                                vault_hover = Some(idx);
+                            }
+                            break;
+                        }
+                        y += h;
+                    }
+                } else {
+                    let row_h = right_row_height(self.right_selected, s);
+                    let (scroll, count) = match self.right_selected {
+                        0 => (self.files_panel.scroll, self.files_panel.entries.len()),
+                        1 => (self.find_panel.scroll, self.find_panel.results.len()),
+                        _ => (0.0, 0),
+                    };
+                    let idx = ((my - top + scroll) / row_h).floor();
+                    if idx >= 0.0 && (idx as usize) < count {
+                        let idx = idx as usize;
+                        match self.right_selected {
+                            0 => files_hover = Some(idx),
+                            1 => find_hover = Some(idx),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -3184,17 +3635,6 @@ impl Lumen {
                 }
             }
         }
-        let workspace_scrollbar_hover = if layout.left_w > 0.0 {
-            let (top, viewport, _, max) = self.workspace_list_metrics(&layout);
-            let slot = (WORKSPACE_CARD_H + WORKSPACE_GAP) * s;
-            (max / slot).floor() * slot > 0.0
-                && mx >= layout.left_w - 18.0 * s
-                && mx <= layout.left_w
-                && my >= top
-                && my <= top + viewport
-        } else {
-            false
-        };
         if icon_hover != self.icon_hover
             || right_hover != self.right_hover
             || chip_hover != self.chip_hover
@@ -3202,7 +3642,6 @@ impl Lumen {
             || pane_icon_hover != self.pane_icon_hover
             || sidebar_hover != self.sidebar_hover
             || self.workspace_close_hover != workspace_close_hover
-            || self.workspace_scrollbar_hover != workspace_scrollbar_hover
             || files_hover != self.files_panel.hover
             || find_hover != self.find_panel.hover
             || vault_hover != self.vault_panel.hover
@@ -3214,7 +3653,6 @@ impl Lumen {
             self.pane_icon_hover = pane_icon_hover;
             self.sidebar_hover = sidebar_hover;
             self.workspace_close_hover = workspace_close_hover;
-            self.workspace_scrollbar_hover = workspace_scrollbar_hover;
             self.files_panel.hover = files_hover;
             self.find_panel.hover = find_hover;
             self.vault_panel.hover = vault_hover;
@@ -3378,22 +3816,11 @@ impl Lumen {
         let Some(g) = self.workspace_scrollbar else {
             return false;
         };
-        let s = layout.s;
-        if x < layout.left_w - 16.0 * s
-            || x > layout.left_w
-            || y < g.track_y
-            || y > g.track_y + g.track_h
-        {
+        let Some((grab, on_thumb)) = scrollbar_grab(&g, layout.left_w, x, y, layout.s) else {
             return false;
-        }
-        let on_thumb = y >= g.thumb_y && y <= g.thumb_y + g.thumb_h;
-        let grab = if on_thumb {
-            y - g.thumb_y
-        } else {
-            g.thumb_h * 0.5
         };
         self.workspace_scroll_drag = Some(ScrollDrag { grab });
-        self.workspace_scrollbar_visible_until = Some(Instant::now() + Duration::from_millis(1200));
+        self.workspace_scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_HIDE_DELAY);
         if !on_thumb {
             self.apply_workspace_scrollbar_y(y, grab);
         }
@@ -3403,20 +3830,24 @@ impl Lumen {
         true
     }
 
+    fn apply_vault_scroll_y(&mut self, y: f32, grab: f32) {
+        let Some(g) = self.vault_panel.scrollbar else {
+            return;
+        };
+        self.vault_panel.scroll = scrollbar_offset_for(&g, y, grab);
+        self.vault_panel.last_scroll = Some(Instant::now());
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
     fn apply_workspace_scrollbar_y(&mut self, y: f32, grab: f32) {
         let Some(g) = self.workspace_scrollbar else {
             return;
         };
-        let max = (g.total - g.visible).max(0.0);
-        if max <= 0.0 {
-            return;
-        }
-        let travel = (g.track_h - g.thumb_h).max(1.0);
-        let top = (y - g.track_y - grab).clamp(0.0, travel);
-        let raw = top / travel * max;
         // Keep the raw offset (the draw snaps it to whole cards).
-        self.workspace_scroll = raw.clamp(0.0, max);
-        self.workspace_scrollbar_visible_until = Some(Instant::now() + Duration::from_millis(1200));
+        self.workspace_scroll = scrollbar_offset_for(&g, y, grab);
+        self.workspace_scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_HIDE_DELAY);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -3429,16 +3860,14 @@ impl Lumen {
         let Some(g) = self.scrollbar else {
             return false;
         };
-        let on_thumb = y >= g.thumb_y && y <= g.thumb_y + g.thumb_h;
-        let grab = if on_thumb {
-            y - g.thumb_y
-        } else {
-            g.thumb_h * 0.5
+        let Some((grab, on_thumb)) = scrollbar_grab(&g, layout.focus_right, x, y, layout.s) else {
+            return false;
         };
         self.selection = None;
         self.press_cell = None;
         self.scrollbar_hover = true;
         self.scroll_drag = Some(ScrollDrag { grab });
+        self.scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_HIDE_DELAY);
         if !on_thumb {
             self.apply_scrollbar_y(y, grab);
         }
@@ -3453,16 +3882,11 @@ impl Lumen {
         let Some(g) = self.scrollbar else {
             return;
         };
-        let max_offset = (g.total - g.visible).max(0.0);
-        if max_offset <= 0.0 {
-            return;
-        }
-        let travel = (g.track_h - g.thumb_h).max(1.0);
-        let top = (y - g.track_y - grab).clamp(0.0, travel);
-        let row = (top / travel * max_offset).round() as u64;
+        let row = scrollbar_offset_for(&g, y, grab).round() as u64;
         if let Some(tab) = self.focused_tab_mut() {
             tab.session.scroll_to(row);
         }
+        self.scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_HIDE_DELAY);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -3816,7 +4240,7 @@ impl Lumen {
         let layout = self.layout();
         let (_, _, _, max) = self.workspace_list_metrics(&layout);
         self.workspace_scroll = max;
-        self.workspace_scrollbar_visible_until = Some(Instant::now() + Duration::from_millis(1200));
+        self.workspace_scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_HIDE_DELAY);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -4069,6 +4493,72 @@ impl Lumen {
         };
     }
 
+    fn vault_items(&self) -> Vec<VaultItem> {
+        let panel = &self.vault_panel;
+        let query = panel.query.trim().to_lowercase();
+        let mut groups: Vec<(String, String, VaultGroupIcon, Vec<usize>)> = Vec::new();
+        for (i, row) in panel.rows.iter().enumerate() {
+            if !query.is_empty() {
+                let title = row.title.to_lowercase();
+                let folder = row.folder.to_lowercase();
+                if !title.contains(&query) && !folder.contains(&query) {
+                    continue;
+                }
+            }
+            let (key, label, icon) = match panel.mode {
+                VaultMode::Recent => {
+                    let (key, label) = vault_date_bucket(row.modified);
+                    (key, label, VaultGroupIcon::Date)
+                }
+                VaultMode::Folder => (
+                    row.project.clone(),
+                    row.folder.clone(),
+                    VaultGroupIcon::Folder,
+                ),
+                VaultMode::Agent => {
+                    let (key, label) = vault_agent_group(&row.kind);
+                    let icon = agent_from_kind(&row.kind);
+                    (key, label, VaultGroupIcon::Agent(icon))
+                }
+            };
+            if let Some(group) = groups.iter_mut().find(|g| g.0 == key) {
+                group.3.push(i);
+            } else {
+                groups.push((key, label, icon, vec![i]));
+            }
+        }
+        if panel.mode == VaultMode::Agent {
+            groups.sort_by_key(|g| vault_agent_rank(&g.0));
+        }
+        let mut items = Vec::new();
+        for (key, label, icon, rows) in groups {
+            let collapsed = panel.collapsed.contains(&key);
+            items.push(VaultItem::Group {
+                key: key.clone(),
+                label,
+                count: rows.len(),
+                collapsed,
+                icon,
+            });
+            if collapsed {
+                continue;
+            }
+            let shown = panel
+                .visible
+                .get(&key)
+                .copied()
+                .unwrap_or(5)
+                .min(rows.len());
+            for row in rows.iter().take(shown) {
+                items.push(VaultItem::Row { row: *row });
+            }
+            if shown < rows.len() {
+                items.push(VaultItem::More { key });
+            }
+        }
+        items
+    }
+
     fn load_vault(&mut self) {
         self.vault_panel.loading = true;
         let proxy = self.proxy.clone();
@@ -4115,7 +4605,102 @@ impl Lumen {
         }
     }
 
+    fn on_vault_click(&mut self, layout: &Layout, mx: f32, my: f32) {
+        let s = layout.s;
+        let right_x = layout.center_x + layout.center_w;
+        let inner_x = right_x + RIGHT_PAD * s;
+        let inner_w = (layout.right_w - 2.0 * RIGHT_PAD * s).max(1.0);
+        let seg_y = layout.breadcrumb_h + 8.0 * s;
+        let seg_h = 27.0 * s;
+        if my >= seg_y && my <= seg_y + seg_h {
+            let rel = ((mx - inner_x) / inner_w).clamp(0.0, 0.999);
+            let mode = match (rel * 3.0) as usize {
+                0 => VaultMode::Recent,
+                1 => VaultMode::Folder,
+                _ => VaultMode::Agent,
+            };
+            if self.vault_panel.mode != mode {
+                self.vault_panel.mode = mode;
+                self.vault_panel.scroll = 0.0;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
+        let search_y = seg_y + seg_h + 6.0 * s;
+        let search_h = 28.0 * s;
+        if my >= search_y && my <= search_y + search_h {
+            if !self.vault_panel.query.is_empty() && mx >= inner_x + inner_w - 28.0 * s {
+                self.vault_panel.query.clear();
+                self.vault_panel.scroll = 0.0;
+            } else {
+                self.vault_panel.focused = true;
+                self.cursor_on = true;
+                self.blink_at = Instant::now() + Duration::from_millis(530);
+            }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
+        let top = right_list_top(2, s, layout.breadcrumb_h);
+        if my < top {
+            self.vault_panel.focused = false;
+            return;
+        }
+        if let Some(g) = self.vault_panel.scrollbar {
+            if let Some((grab, on_thumb)) = scrollbar_grab(&g, right_x + layout.right_w, mx, my, s)
+            {
+                self.vault_panel.scroll_drag = Some(ScrollDrag { grab });
+                self.vault_panel.last_scroll = Some(Instant::now());
+                if !on_thumb {
+                    self.apply_vault_scroll_y(my, grab);
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                return;
+            }
+        }
+        let items = self.vault_items();
+        let mut y = top - self.vault_panel.scroll;
+        for item in items {
+            let h = vault_item_height(&item, s);
+            if my >= y && my < y + h {
+                match item {
+                    VaultItem::Group { key, .. } => {
+                        if !self.vault_panel.collapsed.remove(&key) {
+                            self.vault_panel.collapsed.insert(key);
+                        }
+                    }
+                    VaultItem::More { key } => {
+                        let entry = self.vault_panel.visible.entry(key).or_insert(5);
+                        *entry += 10;
+                    }
+                    VaultItem::Row { row } => {
+                        if let Some(row) = self.vault_panel.rows.get(row).cloned() {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(&row.session);
+                            }
+                            self.hud_text(format!("已复制 {} 会话 ID", row.kind), 1800);
+                        }
+                    }
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                return;
+            }
+            y += h;
+        }
+    }
+
     fn on_right_panel_click(&mut self, layout: &Layout, mx: f32, my: f32) {
+        if self.right_selected == 2 {
+            self.on_vault_click(layout, mx, my);
+            return;
+        }
         let s = layout.s;
         let right_x = layout.center_x + layout.center_w;
         let inner_x = right_x + RIGHT_PAD * s;
@@ -4235,6 +4820,7 @@ impl Lumen {
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
         self.find_panel.focused = false;
+        self.vault_panel.focused = false;
 
         if self.try_begin_scrollbar_drag(&layout, mx, my) {
             return;
@@ -4508,7 +5094,7 @@ impl Lumen {
                 };
                 self.workspace_scroll = (self.workspace_scroll - delta_px).clamp(0.0, max);
                 self.workspace_scrollbar_visible_until =
-                    Some(Instant::now() + Duration::from_millis(1200));
+                    Some(Instant::now() + SCROLLBAR_HIDE_DELAY);
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -4517,15 +5103,20 @@ impl Lumen {
         }
         if layout.right_w > 0.0 && mx >= layout.center_x + layout.center_w {
             let top = right_list_top(self.right_selected, s, layout.breadcrumb_h);
-            let row_h = right_row_height(self.right_selected, s);
-            let count = match self.right_selected {
-                0 => self.files_panel.entries.len(),
-                1 => self.find_panel.results.len(),
-                2 => self.vault_panel.rows.len(),
-                _ => 0,
-            };
             let bottom = layout.h - 8.0 * s;
-            let max_scroll = (count as f32 * row_h - (bottom - top)).max(0.0);
+            let max_scroll = if self.right_selected == 2 {
+                let items = self.vault_items();
+                let total: f32 = items.iter().map(|it| vault_item_height(it, s)).sum();
+                (total - (bottom - top)).max(0.0)
+            } else {
+                let row_h = right_row_height(self.right_selected, s);
+                let count = if self.right_selected == 0 {
+                    self.files_panel.entries.len()
+                } else {
+                    self.find_panel.results.len()
+                };
+                (count as f32 * row_h - (bottom - top)).max(0.0)
+            };
             if max_scroll > 0.0 {
                 let delta_px = match delta {
                     MouseScrollDelta::LineDelta(x, y) => {
@@ -4552,6 +5143,7 @@ impl Lumen {
                     2 => {
                         self.vault_panel.scroll =
                             (self.vault_panel.scroll - delta_px).clamp(0.0, max_scroll);
+                        self.vault_panel.last_scroll = Some(Instant::now());
                     }
                     _ => {}
                 }
@@ -4595,7 +5187,7 @@ impl Lumen {
             }
             return;
         }
-        self.scrollbar_visible_until = Some(Instant::now() + Duration::from_millis(1200));
+        self.scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_HIDE_DELAY);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -4980,6 +5572,10 @@ impl ApplicationHandler<Msg> for Lumen {
                     self.apply_sidebar_drag(&layout, position.x as f32);
                     return;
                 }
+                if let Some(drag) = self.vault_panel.scroll_drag {
+                    self.apply_vault_scroll_y(position.y as f32, drag.grab);
+                    return;
+                }
                 if let Some(drag) = self.workspace_scroll_drag {
                     self.apply_workspace_scrollbar_y(position.y as f32, drag.grab);
                     return;
@@ -5111,6 +5707,12 @@ impl ApplicationHandler<Msg> for Lumen {
                     }
                     return;
                 }
+                if self.vault_panel.scroll_drag.take().is_some() {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
                 let pressed = self.press_cell.take();
                 if self.selection.is_none() {
                     if let Some(cell) = pressed {
@@ -5139,6 +5741,15 @@ impl ApplicationHandler<Msg> for Lumen {
                             if let Some(w) = &self.window {
                                 w.request_redraw();
                             }
+                        } else if self.vault_panel.focused {
+                            self.vault_panel.query.push_str(&text);
+                            self.vault_panel.preedit.clear();
+                            self.vault_panel.scroll = 0.0;
+                            self.cursor_on = true;
+                            self.blink_at = Instant::now() + Duration::from_millis(530);
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
                         } else {
                             self.preedit.clear();
                             self.wake_cursor();
@@ -5151,7 +5762,16 @@ impl ApplicationHandler<Msg> for Lumen {
                     }
                 }
                 Ime::Preedit(text, _) => {
-                    if self.find_panel.focused {
+                    if self.vault_panel.focused {
+                        if self.vault_panel.preedit != text {
+                            self.vault_panel.preedit = text;
+                            self.cursor_on = true;
+                            self.blink_at = Instant::now() + Duration::from_millis(530);
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
+                    } else if self.find_panel.focused {
                         if self.find_panel.preedit != text {
                             self.find_panel.preedit = text;
                             self.start_find();
@@ -5279,12 +5899,53 @@ impl ApplicationHandler<Msg> for Lumen {
             self.scan_agents();
         }
         let mut next = now + Duration::from_millis(530);
+        // Scrollbars fade out linearly after their 600ms hide delay. While
+        // fading we ask for frames every ~16ms so the opacity animates.
+        if let Some(last) = self.vault_panel.last_scroll {
+            let until = last + SCROLLBAR_HIDE_DELAY;
+            let end = until + SCROLLBAR_FADE;
+            if now >= end {
+                self.vault_panel.last_scroll = None;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            } else if now >= until {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                next = next.min(now + Duration::from_millis(16));
+            } else {
+                next = next.min(until);
+            }
+        }
         if let Some(until) = self.scrollbar_visible_until {
-            if now >= until {
+            let end = until + SCROLLBAR_FADE;
+            if now >= end {
                 self.scrollbar_visible_until = None;
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
+            } else if now >= until {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                next = next.min(now + Duration::from_millis(16));
+            } else {
+                next = next.min(until);
+            }
+        }
+        if let Some(until) = self.workspace_scrollbar_visible_until {
+            let end = until + SCROLLBAR_FADE;
+            if now >= end {
+                self.workspace_scrollbar_visible_until = None;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            } else if now >= until {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                next = next.min(now + Duration::from_millis(16));
             } else {
                 next = next.min(until);
             }
@@ -5326,7 +5987,7 @@ fn workspace_close_rect(margin: f32, card_w: f32, y: f32, s: f32) -> [f32; 4] {
 
 fn right_list_top(tab: usize, s: f32, breadcrumb_h: f32) -> f32 {
     match tab {
-        2 => breadcrumb_h + 38.0 * s,
+        2 => breadcrumb_h + 75.0 * s,
         _ => breadcrumb_h + 48.0 * s,
     }
 }
@@ -5339,6 +6000,64 @@ fn right_row_height(tab: usize, s: f32) -> f32 {
     }
 }
 
+fn vault_item_height(item: &VaultItem, s: f32) -> f32 {
+    match item {
+        VaultItem::Group { .. } => 36.0 * s,
+        VaultItem::Row { .. } => VAULT_ROW_H * s,
+        VaultItem::More { .. } => 24.0 * s,
+    }
+}
+
+fn vault_date_bucket(ts: u64) -> (String, String) {
+    use chrono::{Datelike, Local, TimeZone};
+    let Some(dt) = Local.timestamp_opt(ts as i64, 0).single() else {
+        return (String::new(), "更早".into());
+    };
+    let date = dt.date_naive();
+    let days = (Local::now().date_naive() - date).num_days();
+    let label = if days <= 0 {
+        "今天".to_string()
+    } else if days == 1 {
+        "昨天".to_string()
+    } else if days < 7 {
+        let w = match date.weekday() {
+            chrono::Weekday::Mon => "星期一",
+            chrono::Weekday::Tue => "星期二",
+            chrono::Weekday::Wed => "星期三",
+            chrono::Weekday::Thu => "星期四",
+            chrono::Weekday::Fri => "星期五",
+            chrono::Weekday::Sat => "星期六",
+            chrono::Weekday::Sun => "星期日",
+        };
+        w.to_string()
+    } else {
+        format!("{}年{}月{}日", date.year(), date.month(), date.day())
+    };
+    (format!("{:?}", date), label)
+}
+
+fn vault_agent_group(kind: &str) -> (String, String) {
+    let k = kind.to_lowercase();
+    if k.contains("claude") {
+        ("claude".into(), "Claude Code".into())
+    } else if k.contains("codex") {
+        ("codex".into(), "Codex".into())
+    } else if k.contains("opencode") {
+        ("opencode".into(), "OpenCode".into())
+    } else {
+        (format!("other:{k}"), kind.to_string())
+    }
+}
+
+fn vault_agent_rank(key: &str) -> u8 {
+    match key {
+        "claude" => 0,
+        "codex" => 1,
+        "opencode" => 2,
+        _ => 3,
+    }
+}
+
 fn relative_time(modified: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5348,11 +6067,11 @@ fn relative_time(modified: u64) -> String {
     if delta < 60 {
         "刚刚".to_string()
     } else if delta < 3600 {
-        format!("{} 分钟前", delta / 60)
+        format!("{}分钟前", delta / 60)
     } else if delta < 86_400 {
-        format!("{} 小时前", delta / 3600)
+        format!("{}小时前", delta / 3600)
     } else {
-        format!("{} 天前", delta / 86_400)
+        format!("{}天前", delta / 86_400)
     }
 }
 
@@ -5811,15 +6530,21 @@ fn scan_vault() -> Vec<VaultRow> {
         let text = std::fs::read_to_string(&path)
             .map(|t| t.chars().take(16_000).collect::<String>())
             .unwrap_or_default();
-        let title = json_string_field(&text, "\"summary\":\"")
-            .or_else(|| json_string_field(&text, "\"text\":\""))
-            .or_else(|| json_string_field(&text, "\"content\":\""))
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| {
-                path.file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            });
+        let title = if kind == "Codex" {
+            codex_session_title(&path)
+        } else {
+            claude_session_title(&path).or_else(|| {
+                json_string_field(&text, "\"summary\":\"")
+                    .or_else(|| json_string_field(&text, "\"text\":\""))
+                    .or_else(|| json_string_field(&text, "\"content\":\""))
+                    .filter(|t| !t.trim().is_empty())
+            })
+        }
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        });
         let project = json_string_field(&text, "\"cwd\":\"").unwrap_or_else(|| {
             path.parent()
                 .and_then(|p| p.file_name())
@@ -5830,19 +6555,188 @@ fn scan_vault() -> Vec<VaultRow> {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        let folder = Path::new(&project)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| project.clone());
+        let branch = git_branch(Path::new(&project)).unwrap_or_default();
         rows.push((
             modified,
             VaultRow {
                 kind: kind.to_string(),
                 title,
                 project,
+                folder,
+                branch,
                 session,
                 modified,
             },
         ));
     }
+
+    for row in scan_opencode_sessions(&home) {
+        rows.push((row.modified, row));
+    }
     rows.sort_by_key(|row| std::cmp::Reverse(row.0));
     rows.into_iter().take(200).map(|(_, row)| row).collect()
+}
+
+/// First real user message in a Claude Code transcript, skipping synthetic
+/// tags and falling back to the stored summary.
+fn claude_session_title(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    use std::io::BufRead;
+    let mut summary = None;
+    for line in reader.lines().take(400) {
+        let Ok(line) = line else { break };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match value.get("type").and_then(|v| v.as_str()) {
+            Some("summary") => {
+                if summary.is_none() {
+                    summary = value
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+            }
+            Some("user") => {
+                let message = value.get("message");
+                let role = message.and_then(|m| m.get("role")).and_then(|v| v.as_str());
+                if role != Some("user") {
+                    continue;
+                }
+                let text = match message.and_then(|m| m.get("content")) {
+                    Some(serde_json::Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    _ => continue,
+                };
+                let text = text.trim();
+                if text.is_empty() || text.starts_with('<') {
+                    continue;
+                }
+                let first_line = text.lines().next().unwrap_or(text).trim();
+                if !first_line.is_empty() {
+                    return Some(first_line.chars().take(80).collect());
+                }
+            }
+            _ => {}
+        }
+    }
+    summary
+}
+
+/// First real user message in a Codex rollout file, skipping the synthetic
+/// `<environment_context>` prefix block.
+fn codex_session_title(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    use std::io::BufRead;
+    for line in reader.lines().take(400) {
+        let Ok(line) = line else { break };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(payload) = value.get("payload") else {
+            continue;
+        };
+        let role = payload.get("role").and_then(|v| v.as_str());
+        let kind = payload.get("type").and_then(|v| v.as_str());
+        let is_user = role == Some("user") || kind == Some("user_message") || kind == Some("user");
+        if !is_user {
+            continue;
+        }
+        let text = if let Some(content) = payload.get("content").and_then(|v| v.as_array()) {
+            content
+                .iter()
+                .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let text = text.trim();
+        if text.is_empty() || text.starts_with('<') {
+            continue;
+        }
+        let first_line = text.lines().next().unwrap_or(text).trim();
+        if first_line.is_empty() {
+            continue;
+        }
+        return Some(first_line.chars().take(80).collect());
+    }
+    None
+}
+
+/// OpenCode v2 keeps sessions in a local SQLite database.
+fn scan_opencode_sessions(home: &Path) -> Vec<VaultRow> {
+    let db = home.join(".local/share/opencode/opencode.db");
+    if !db.is_file() {
+        return Vec::new();
+    }
+    let output = match std::process::Command::new("sqlite3")
+        .arg("-separator")
+        .arg("\u{1f}")
+        .arg(&db)
+        .arg(
+            "select id, ifnull(title,''), ifnull(directory,''), time_updated \
+             from session_v2 order by time_updated desc limit 200;",
+        )
+        .output()
+    {
+        Ok(out) => out,
+        Err(_) => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split('\u{1f}');
+        let Some(id) = parts.next() else { continue };
+        let title = parts.next().unwrap_or("").trim();
+        let directory = parts.next().unwrap_or("").trim();
+        let updated = parts
+            .next()
+            .unwrap_or("0")
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0);
+        if id.is_empty() {
+            continue;
+        }
+        if directory.is_empty() {
+            continue;
+        }
+        let project = directory.to_string();
+        let folder = Path::new(&project)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| project.clone());
+        rows.push(VaultRow {
+            kind: "OpenCode".into(),
+            title: if title.is_empty() {
+                id.to_string()
+            } else {
+                title.to_string()
+            },
+            project,
+            folder,
+            branch: git_branch(Path::new(directory)).unwrap_or_default(),
+            session: id.to_string(),
+            modified: updated / 1000,
+        });
+    }
+    rows
 }
 
 fn zsh_history_commands() -> Vec<String> {
