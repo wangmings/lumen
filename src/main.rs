@@ -5554,13 +5554,19 @@ fn tab_display_title(tab: &PaneTab) -> String {
     // tab follows the shell's working directory.
     if let Some(title) = tab.session.terminal.explicit_title() {
         if !title.is_empty() {
-            // OpenCode prefixes its title with "OC | "; the provider icon
-            // already identifies it, so drop the prefix.
+            // Trim surrounding whitespace, then drop OpenCode's "OC | "
+            // prefix since the provider icon already identifies it.
+            let title = title.trim();
             let title = title
                 .strip_prefix("OC | ")
                 .or_else(|| title.strip_prefix("OC| "))
                 .or_else(|| title.strip_prefix("OC|"))
-                .unwrap_or(&title);
+                .unwrap_or(title)
+                .trim_start();
+            // Some agents prefix the title with a status symbol followed by a
+            // space (Claude Code uses "✳ Claude Code"); drop it when the
+            // symbol has no glyph in the UI font.
+            let title = strip_status_prefix(title);
             return title.to_string();
         }
     }
@@ -5574,6 +5580,25 @@ fn tab_display_title(tab: &PaneTab) -> String {
 }
 
 /// Last path component, with the home directory shown as `home`.
+fn strip_status_prefix(title: &str) -> &str {
+    let mut s = title.trim_start();
+    loop {
+        let mut chars = s.chars();
+        let Some(first) = chars.next() else {
+            break;
+        };
+        if first.is_alphanumeric() {
+            break;
+        }
+        let rest = &s[first.len_utf8()..];
+        if !rest.starts_with(char::is_whitespace) {
+            break;
+        }
+        s = rest.trim_start();
+    }
+    s
+}
+
 fn path_leaf_title(path: &Path) -> String {
     if path == home_dir() {
         return "home".into();
