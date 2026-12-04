@@ -2426,12 +2426,7 @@ impl Lumen {
                             .filter(|g| g.w > 0.0);
                         if let Some(g) = g {
                             let inst = TextInstance {
-                                rect: [
-                                    (x + g.left).round(),
-                                    (baseline - g.top).round(),
-                                    g.w,
-                                    g.h,
-                                ],
+                                rect: [(x + g.left).round(), (baseline - g.top).round(), g.w, g.h],
                                 uv: g.uv,
                                 color: self.theme.fg,
                             };
