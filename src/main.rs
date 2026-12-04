@@ -529,6 +529,15 @@ struct ScrollDrag {
     grab: f32,
 }
 
+#[derive(Clone, Copy)]
+struct RightTabDrag {
+    id: usize,
+    press_x: f32,
+    pointer_x: f32,
+    /// Pill left at drag start; the tab follows the pointer from here.
+    origin_x: f32,
+}
+
 const SCROLLBAR_HIDE_DELAY: Duration = Duration::from_millis(500);
 /// Linear fade applied after the hide deadline.
 const SCROLLBAR_FADE: Duration = Duration::from_millis(220);
@@ -748,6 +757,12 @@ struct Lumen {
     icon_hover: Option<Icon>,
     right_hover: usize,
     right_selected: usize,
+    /// Display order of the right-panel tabs (item ids 0..3).
+    right_order: Vec<usize>,
+    /// Active tab drag (pointer tracking for a smooth follow).
+    right_tab_drag: Option<RightTabDrag>,
+    /// Animated x position per tab id while tabs glide.
+    right_tab_anim: HashMap<usize, f32>,
     sidebar_collapsed: bool,
     right_collapsed: bool,
     /// Whether the window currently occupies less than the full screen; used
@@ -866,6 +881,9 @@ impl Lumen {
             icon_hover: None,
             right_hover: usize::MAX,
             right_selected: 1,
+            right_order: vec![0, 1, 2, 3],
+            right_tab_drag: None,
+            right_tab_anim: HashMap::new(),
             sidebar_collapsed: false,
             right_collapsed: false,
             was_fullscreen: false,
@@ -1500,7 +1518,11 @@ impl Lumen {
         out
     }
 
-    fn header_right_items(&mut self, layout: &Layout) -> Vec<(Icon, &'static str, [f32; 4], f32)> {
+    /// Target layout of the right-panel tabs (no drag animation applied).
+    fn right_tab_layout(
+        &mut self,
+        layout: &Layout,
+    ) -> Vec<(Icon, &'static str, [f32; 4], f32, usize)> {
         let s = layout.s;
         let icon_px = (13.5 * s).round();
         let label_px = (12.0 * s).round();
@@ -1508,13 +1530,15 @@ impl Lumen {
         let y = (layout.breadcrumb_h - box_h) * 0.5;
         let pad = 5.0 * s;
         let mut rx = layout.center_x + layout.center_w + 12.0 * s;
-        let mut out = Vec::with_capacity(4);
-        for (icon, label) in [
+        let tabs = [
             (Icon::Folder, "文件"),
             (Icon::Search, "查找"),
             (Icon::LibraryBig, "会话"),
             (Icon::Dock, "Dock"),
-        ] {
+        ];
+        let mut out = Vec::with_capacity(4);
+        for &id in &self.right_order {
+            let (icon, label) = tabs[id.min(tabs.len() - 1)];
             let icon_w = self
                 .font
                 .icon(icon.ch(), icon_px)
@@ -1527,10 +1551,57 @@ impl Lumen {
                 icon_w + 6.0 * s + tw + 2.0 * pad,
                 box_h + s,
             ];
-            out.push((icon, label, pill, icon_w));
+            out.push((icon, label, pill, icon_w, id));
             rx += icon_w + 6.0 * s + tw + 20.0 * s;
         }
         out
+    }
+
+    /// Tabs at their animated x positions; the dragged tab follows the pointer.
+    fn header_right_items(
+        &mut self,
+        layout: &Layout,
+    ) -> Vec<(Icon, &'static str, [f32; 4], f32, usize)> {
+        let mut items = self.right_tab_layout(layout);
+        for item in &mut items {
+            if let Some(x) = self.right_tab_anim.get(&item.4) {
+                item.2[0] = *x;
+            }
+        }
+        items
+    }
+
+    fn animate_right_tabs(&mut self, layout: &Layout) {
+        if self.right_order.is_empty() {
+            return;
+        }
+        let targets = self.right_tab_layout(layout);
+        let drag = self.right_tab_drag;
+        let mut next = self.right_tab_anim.clone();
+        let mut unsettled = false;
+        for (_, _, pill, _, id) in &targets {
+            let target = pill[0];
+            if let Some(d) = drag {
+                if d.id == *id {
+                    next.insert(*id, d.origin_x + (d.pointer_x - d.press_x));
+                    continue;
+                }
+            }
+            let current = next.get(id).copied().unwrap_or(target);
+            let eased = current + (target - current) * 0.35;
+            if (target - eased).abs() > 0.5 {
+                unsettled = true;
+                next.insert(*id, eased);
+            } else {
+                next.insert(*id, target);
+            }
+        }
+        self.right_tab_anim = next;
+        if (unsettled || drag.is_some()) && self.window.is_some() {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
     }
 
     fn header_right_x(&mut self, layout: &Layout) -> [f32; 4] {
@@ -1949,10 +2020,19 @@ impl Lumen {
             self.push_icon(&mut texts, icon, r, icon_px, icon_color);
         }
         if layout.right_w > 0.0 {
+            self.animate_right_tabs(&layout);
             let label_px = (12.0 * s).round();
             let items = self.header_right_items(&layout);
-            for (idx, (icon, label, pill, icon_w)) in items.iter().enumerate() {
-                if self.right_hover == idx || self.right_selected == idx {
+            let mut order: Vec<usize> = (0..items.len()).collect();
+            if let Some(drag) = self.right_tab_drag {
+                if let Some(pos) = items.iter().position(|it| it.4 == drag.id) {
+                    order.retain(|i| *i != pos);
+                    order.push(pos);
+                }
+            }
+            for idx in order {
+                let (icon, label, pill, icon_w, id) = &items[idx];
+                if self.right_hover == *id || self.right_selected == *id {
                     rects.push(round(*pill, self.theme.sidebar_item_hover, 7.0 * s));
                 }
                 let box_h = 20.0 * s;
@@ -3122,6 +3202,8 @@ impl Lumen {
                     (VaultMode::Agent, Icon::Users, "代理"),
                 ];
                 let seg_px = (12.5 * s).round();
+                // Same label size as the panel's top tabs.
+                let seg_label_px = (12.0 * s).round();
                 for (i, (mode, icon, label)) in modes.iter().enumerate() {
                     let bx = inner_x + i as f32 * (seg_w + seg_gap);
                     let selected = self.vault_panel.mode == *mode;
@@ -3145,7 +3227,10 @@ impl Lumen {
                         seg_px,
                         fg,
                     );
-                    let base = seg_y + (seg_h + ascent - self.font.ui_descent_at(px)) * 0.5;
+                    let base = seg_y
+                        + (seg_h + self.font.ui_ascent_at(seg_label_px)
+                            - self.font.ui_descent_at(seg_label_px))
+                            * 0.5;
                     push_text(
                         &mut self.font,
                         texts,
@@ -3153,7 +3238,7 @@ impl Lumen {
                         label,
                         (bx + 26.0 * s).round(),
                         base.round(),
-                        px,
+                        seg_label_px,
                         fg,
                     );
                 }
@@ -3174,8 +3259,11 @@ impl Lumen {
                     text_color,
                 );
                 let text_x = inner_x + 28.0 * s;
-                let search_base =
-                    search_y + (search_h + ascent - self.font.ui_descent_at(px)) * 0.5;
+                let search_px = (12.0 * s).round();
+                let search_base = search_y
+                    + (search_h + self.font.ui_ascent_at(search_px)
+                        - self.font.ui_descent_at(search_px))
+                        * 0.5;
                 let query = format!("{}{}", self.vault_panel.query, self.vault_panel.preedit);
                 if query.is_empty() {
                     if !self.vault_panel.focused {
@@ -3186,7 +3274,7 @@ impl Lumen {
                             "搜索会话…",
                             text_x.round(),
                             search_base.round(),
-                            px,
+                            search_px,
                             dim,
                         );
                     }
@@ -3204,7 +3292,7 @@ impl Lumen {
                         });
                     }
                 } else {
-                    let label = self.fit_label(&query, px, inner_w - 40.0 * s);
+                    let label = self.fit_label(&query, search_px, inner_w - 40.0 * s);
                     push_text(
                         &mut self.font,
                         texts,
@@ -3212,11 +3300,11 @@ impl Lumen {
                         &label,
                         text_x.round(),
                         search_base.round(),
-                        px,
+                        search_px,
                         text_color,
                     );
                     if self.vault_panel.focused && self.cursor_on {
-                        let cx = (text_x + self.font.text_width(&label, px) + s)
+                        let cx = (text_x + self.font.text_width(&label, search_px) + s)
                             .min(inner_x + inner_w - 28.0 * s);
                         rects.push(RectInstance {
                             rect: [cx.round(), (search_y + 7.0 * s).round(), 1.5 * s, 14.0 * s],
@@ -3339,12 +3427,14 @@ impl Lumen {
                                     text_color,
                                 );
                                 let lw = self.font.text_width(label, px);
-                                push_text(
+                                let count_x = inner_x + 30.0 * s + lw;
+                                let count_text = count.to_string();
+                                let count_w = self.font.text_width_bold(&count_text, small);
+                                push_text_bold(
                                     &mut self.font,
                                     texts,
-                                    0,
-                                    &count.to_string(),
-                                    (inner_x + 30.0 * s + lw).round(),
+                                    &count_text,
+                                    count_x.round(),
                                     base.round(),
                                     small,
                                     dim,
@@ -3356,8 +3446,8 @@ impl Lumen {
                                     } else {
                                         Icon::ChevronDown
                                     },
-                                    [inner_x + inner_w - 20.0 * s, gy, 14.0 * s, gh],
-                                    (12.0 * s).round(),
+                                    [count_x + count_w + 4.0 * s, gy, 17.0 * s, gh],
+                                    (15.0 * s).round(),
                                     dim,
                                 );
                             }
@@ -3411,18 +3501,24 @@ impl Lumen {
                                     small,
                                     dim,
                                 );
+                                // Rounded rect dot, centred on the time text.
+                                let time_ascent = self.font.ui_ascent_at(small);
+                                let time_descent = self.font.ui_descent_at(small);
+                                let time_center = y + 20.0 * s - (time_ascent - time_descent) * 0.5;
+                                let dot = 5.0 * s;
                                 rects.push(round(
                                     [
-                                        (inner_x + inner_w - 16.0 * s - time_w).round(),
-                                        (y + 16.0 * s).round(),
-                                        3.0 * s,
-                                        3.0 * s,
+                                        (inner_x + inner_w - 19.0 * s - time_w).round(),
+                                        (time_center - dot * 0.5).round(),
+                                        dot,
+                                        dot,
                                     ],
                                     dim,
-                                    1.5 * s,
+                                    dot * 0.5,
                                 ));
                                 let title_w = (inner_w - 30.0 * s - 70.0 * s).max(10.0);
-                                let title = self.fit_label(&title, px, title_w);
+                                let title_px = (12.0 * s).round();
+                                let title = self.fit_label(&title, title_px, title_w);
                                 push_text(
                                     &mut self.font,
                                     texts,
@@ -3430,7 +3526,7 @@ impl Lumen {
                                     &title,
                                     (inner_x + 30.0 * s).round(),
                                     (y + 20.0 * s).round(),
-                                    px,
+                                    title_px,
                                     text_color,
                                 );
                                 let sub = if branch.is_empty() {
@@ -3534,9 +3630,9 @@ impl Lumen {
         }
         let mut right_hover = usize::MAX;
         if layout.right_w > 0.0 {
-            for (idx, (_, _, r, _)) in self.header_right_items(&layout).iter().enumerate() {
+            for (_, _, r, _, id) in self.header_right_items(&layout).iter() {
                 if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
-                    right_hover = idx;
+                    right_hover = *id;
                 }
             }
         }
@@ -3841,6 +3937,35 @@ impl Lumen {
         self.vault_panel.last_scroll = Some(Instant::now());
         if let Some(w) = &self.window {
             w.request_redraw();
+        }
+    }
+
+    fn reorder_right_tab(&mut self, id: usize, mx: f32, layout: &Layout) {
+        let items = self.right_tab_layout(layout);
+        let Some(cur) = items.iter().position(|it| it.4 == id) else {
+            return;
+        };
+        let mut target = 0usize;
+        for item in &items {
+            if item.4 == id {
+                continue;
+            }
+            let center = item.2[0] + item.2[2] * 0.5;
+            if mx > center {
+                target += 1;
+            }
+        }
+        if target == cur {
+            return;
+        }
+        let mut order = self.right_order.clone();
+        order.remove(cur);
+        order.insert(target.min(order.len()), id);
+        if order != self.right_order {
+            self.right_order = order;
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
     }
 
@@ -4877,13 +5002,20 @@ impl Lumen {
                 }
             }
             if layout.right_w > 0.0 {
-                for (idx, (_, _, r, _)) in self.header_right_items(&layout).iter().enumerate() {
+                for (_, _, r, _, id) in self.header_right_items(&layout).iter() {
+                    let id = *id;
                     if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
-                        self.right_selected = idx;
-                        if idx == 0 || idx == 1 {
+                        self.right_selected = id;
+                        self.right_tab_drag = Some(RightTabDrag {
+                            id,
+                            press_x: mx,
+                            pointer_x: mx,
+                            origin_x: r[0],
+                        });
+                        if id == 0 || id == 1 {
                             self.sync_files_to_cwd();
                         }
-                        if idx == 2 {
+                        if id == 2 {
                             self.load_vault();
                         }
                         if let Some(w) = &self.window {
@@ -5418,6 +5550,36 @@ fn clip_texts_since(texts: &mut Vec<TextInstance>, start: usize, x0: f32, x1: f3
 }
 
 #[allow(clippy::too_many_arguments)]
+fn push_text_bold(
+    font: &mut FontSet,
+    texts: &mut Vec<TextInstance>,
+    text: &str,
+    x: f32,
+    baseline: f32,
+    px: f32,
+    color: [f32; 4],
+) {
+    let mut gx = x;
+    for ch in text.chars() {
+        let step = font.ui_bold_advance(ch, px);
+        if ch == ' ' {
+            gx += step;
+            continue;
+        }
+        if let Some(g) = font.ui_bold_glyph(ch, px) {
+            if g.w > 0.0 {
+                texts.push(TextInstance {
+                    rect: [(gx + g.left).round(), (baseline - g.top).round(), g.w, g.h],
+                    uv: g.uv,
+                    color,
+                });
+            }
+        }
+        gx += step;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_text(
     font: &mut FontSet,
     texts: &mut Vec<TextInstance>,
@@ -5487,6 +5649,8 @@ impl ApplicationHandler<Msg> for Lumen {
         self.renderer = Some(Renderer::new(window.clone()));
         self.window = Some(window.clone());
         window.focus_window();
+        #[cfg(target_os = "macos")]
+        allow_header_drag(&window);
         self.sync_grid(event_loop);
         self.new_tab(event_loop);
         window.request_redraw();
@@ -5551,6 +5715,13 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = position;
                 let layout = self.layout();
+                if let Some(mut drag) = self.right_tab_drag {
+                    drag.pointer_x = position.x as f32;
+                    self.right_tab_drag = Some(drag);
+                    if (drag.pointer_x - drag.press_x).abs() > 4.0 * layout.s {
+                        self.reorder_right_tab(drag.id, drag.pointer_x, &layout);
+                    }
+                }
                 if self.sidebar_drag.is_some() {
                     self.apply_sidebar_drag(&layout, position.x as f32);
                     return;
@@ -5659,6 +5830,7 @@ impl ApplicationHandler<Msg> for Lumen {
                 button: MouseButton::Left,
                 ..
             } => {
+                self.right_tab_drag = None;
                 if let Some(btn) = self.terminal_mouse_button.take() {
                     self.press_cell = None;
                     self.forward_terminal_mouse(btn, false, false);
@@ -6152,6 +6324,78 @@ fn agent_from_kind(kind: &str) -> Option<AgentIcon> {
         Some(AgentIcon::OpenCode)
     } else {
         None
+    }
+}
+
+/// With a transparent full-size title bar AppKit owns drags in the header
+/// region and moves the window instead of delivering them. Reporting the whole
+/// content view as app-owned titlebar content (`_opaqueRectForWindowMoveWhenInTitlebar`,
+/// the same hook Zed uses) lets header drags reach the view; dragging empty
+/// header space still moves the window via `drag_window()`.
+#[cfg(target_os = "macos")]
+fn allow_header_drag(_window: &winit::window::Window) {
+    use objc2::ffi::{
+        class_addMethod, objc_allocateClassPair, objc_registerClassPair, object_getClass,
+        object_setClass,
+    };
+    use objc2::runtime::{AnyObject, Imp, Sel};
+    use objc2::{msg_send, MainThreadMarker};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSRect;
+    use std::ffi::c_void;
+
+    extern "C-unwind" fn no_move(_this: *mut c_void, _sel: Sel) -> i8 {
+        0
+    }
+
+    extern "C-unwind" fn opaque_rect(this: *mut c_void, _sel: Sel) -> NSRect {
+        unsafe { msg_send![this as *mut AnyObject, bounds] }
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let windows = app.windows();
+    let view = if let Some(window) = app.keyWindow().or_else(|| app.mainWindow()) {
+        window.contentView()
+    } else if let Some(window) = windows.iter().next() {
+        window.contentView()
+    } else {
+        None
+    };
+    let Some(view) = view else {
+        return;
+    };
+    unsafe {
+        let obj = &*view as *const _ as *const AnyObject;
+        let base = object_getClass(obj);
+        if base.is_null() {
+            return;
+        }
+        let name = c"LumenContentView";
+        let sub = objc_allocateClassPair(base, name.as_ptr(), 0);
+        if sub.is_null() {
+            return;
+        }
+        let no_move_imp: Imp =
+            std::mem::transmute(no_move as extern "C-unwind" fn(*mut c_void, Sel) -> i8);
+        class_addMethod(
+            sub,
+            objc2::sel!(mouseDownCanMoveWindow),
+            no_move_imp,
+            c"c@:".as_ptr(),
+        );
+        let rect_imp: Imp =
+            std::mem::transmute(opaque_rect as extern "C-unwind" fn(*mut c_void, Sel) -> NSRect);
+        class_addMethod(
+            sub,
+            objc2::sel!(_opaqueRectForWindowMoveWhenInTitlebar),
+            rect_imp,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}@:".as_ptr(),
+        );
+        objc_registerClassPair(sub);
+        object_setClass(obj.cast_mut(), sub);
     }
 }
 

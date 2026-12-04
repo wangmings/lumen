@@ -21,6 +21,7 @@ pub const COPY_ALIGN: u32 = 256;
 const ICON_SLOT: usize = 4;
 const UI_SLOT: usize = 5;
 const UI_CJK_SLOT: usize = 6;
+const UI_BOLD_SLOT: usize = 7;
 
 struct LoadedFonts {
     bytes: Vec<FontData>,
@@ -336,7 +337,10 @@ impl FontSet {
         if slot == UI_SLOT && font.attributes().has_weight_variation() {
             // Match the weight of the PingFang Medium CJK companion.
             builder = builder.variations(&[("wght", 520.0_f32)]);
+        } else if slot == UI_BOLD_SLOT && font.attributes().has_weight_variation() {
+            builder = builder.variations(&[("wght", 680.0_f32)]);
         }
+
         let mut scaler = builder.build();
         let render = Render::new(&[Source::Outline]);
         let image = match render.render(&mut scaler, gid) {
@@ -458,6 +462,43 @@ impl FontSet {
         self.glyph_slot(UI_SLOT, ch, px)
             .or_else(|| self.glyph_slot(UI_CJK_SLOT, ch, px))
             .or_else(|| self.glyph_slot(0, ch, px))
+    }
+
+    /// Glyph from the bold UI face (falls back to CJK/regular).
+    pub fn ui_bold_glyph(&mut self, ch: char, px: f32) -> Option<Glyph> {
+        let px = px.round().clamp(4.0, 160.0);
+        self.glyph_slot(UI_BOLD_SLOT, ch, px)
+            .or_else(|| self.glyph_slot(UI_CJK_SLOT, ch, px))
+            .or_else(|| self.glyph_slot(UI_SLOT, ch, px))
+    }
+
+    pub fn ui_bold_advance(&mut self, ch: char, px: f32) -> f32 {
+        let px = px.round().clamp(4.0, 160.0);
+        for slot in [UI_BOLD_SLOT, UI_CJK_SLOT, UI_SLOT] {
+            let Some(bytes) = self.bytes.get(slot) else {
+                continue;
+            };
+            let face = self.faces.get(slot).copied().unwrap_or(0);
+            let Some(font) = FontRef::from_index(bytes, face) else {
+                continue;
+            };
+            let gid = font.charmap().map(ch);
+            if gid != 0 {
+                let adv = font
+                    .glyph_metrics(&[])
+                    .scale(px)
+                    .advance_width(gid)
+                    .max(0.0);
+                if adv > 0.0 {
+                    return adv;
+                }
+            }
+        }
+        px * 0.5
+    }
+
+    pub fn text_width_bold(&mut self, text: &str, px: f32) -> f32 {
+        text.chars().map(|ch| self.ui_bold_advance(ch, px)).sum()
     }
 
     pub fn icon(&mut self, ch: char, px: f32) -> Option<Glyph> {
@@ -707,6 +748,33 @@ fn emoji_font() -> Option<String> {
     None
 }
 
+fn ui_bold_font_path() -> Option<String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let dirs = [
+        format!("{home}/Library/Fonts"),
+        format!("{home}/.local/share/fonts"),
+        format!("{home}/.fonts"),
+        "/Library/Fonts".to_string(),
+        "/System/Library/Fonts".to_string(),
+    ];
+    for dir in &dirs {
+        for name in [
+            "JetBrainsMono-SemiBold.ttf",
+            "JetBrainsMono-Bold.ttf",
+            "JetBrainsMapleMono-SemiBold.ttf",
+            "JetBrainsMapleMono-Bold.ttf",
+        ] {
+            let path = format!("{dir}/{name}");
+            if Path::new(&path).exists() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn ui_cjk_font() -> Option<(String, usize)> {
     #[cfg(target_os = "macos")]
     {
@@ -843,6 +911,10 @@ fn load_fonts() -> LoadedFonts {
             }
         };
         let ui_fallback = &regular;
+        let ui_bold = ui_bold_font_path()
+            .filter(|p| Path::new(p).exists())
+            .map(|p| load_path(&p, ui_fallback))
+            .unwrap_or_else(|| load_path(ui_fallback, ui_fallback));
         let ui = ui_font_path()
             .filter(|p| Path::new(p).exists())
             .map(|p| load_path(&p, ui_fallback))
@@ -863,8 +935,9 @@ fn load_fonts() -> LoadedFonts {
             FontData::Static(include_bytes!("../assets/fonts/lucide.ttf")),
             ui,
             ui_cjk,
+            ui_bold,
         ];
-        let mut faces = vec![0, 0, 0, 0, 0, 0, ui_cjk_face];
+        let mut faces = vec![0, 0, 0, 0, 0, 0, ui_cjk_face, 0];
 
         let mut push_extra = |path: String| -> Option<usize> {
             if !Path::new(&path).exists() {
