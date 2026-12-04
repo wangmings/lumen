@@ -56,6 +56,7 @@ pub enum Msg {
     MenuAction(MenuAction),
     FindResults(u64, Vec<FileEntry>),
     VaultResults(Vec<VaultRow>),
+    Agents(HashMap<u64, AgentIcon>),
 }
 
 /// Lucide glyphs embedded from `assets/fonts/lucide.ttf`.
@@ -143,7 +144,7 @@ enum AgentKind {
 
 /// Provider marks shown for detected coding agents.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum AgentIcon {
+pub enum AgentIcon {
     Claude,
     Codex,
     OpenCode,
@@ -709,6 +710,7 @@ struct Lumen {
     /// Detected agent per session id, refreshed from the process tree.
     agents: HashMap<u64, AgentIcon>,
     last_agent_scan: Instant,
+    agent_scan_inflight: bool,
     workspace_cards: Vec<WorkspaceCard>,
     workspaces: Vec<WorkspaceState>,
     workspace_selected: usize,
@@ -794,6 +796,7 @@ impl Lumen {
             window_title: String::new(),
             agents: HashMap::new(),
             last_agent_scan: Instant::now() - Duration::from_secs(10),
+            agent_scan_inflight: false,
             // A fresh launch starts with one workspace card.
             workspace_cards: vec![WorkspaceCard {
                 kind: AgentKind::Terminal,
@@ -4351,6 +4354,9 @@ impl Lumen {
 
     /// Match descendant processes of each shell against known coding agents.
     fn scan_agents(&mut self) {
+        if self.agent_scan_inflight {
+            return;
+        }
         let sessions = self.all_session_pids();
         if sessions.is_empty() {
             if !self.agents.is_empty() {
@@ -4361,37 +4367,14 @@ impl Lumen {
             }
             return;
         }
-        let Ok(output) = std::process::Command::new("ps")
-            .args(["-A", "-o", "pid=,ppid=,command="])
-            .output()
-        else {
-            return;
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut children: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
-        for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            let cmd = parts.collect::<Vec<_>>().join(" ");
-            children.entry(ppid).or_default().push((pid, cmd));
-        }
-        let mut found = HashMap::new();
-        for (session, shell) in sessions {
-            if let Some(agent) = detect_agent(shell, &children) {
-                found.insert(session, agent);
-            }
-        }
-        if found != self.agents {
-            self.agents = found;
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
-        }
+        // `ps` runs on a worker thread: running it on the UI thread stalls
+        // scrolling every poll.
+        self.agent_scan_inflight = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let found = detect_agents(&sessions);
+            let _ = proxy.send_event(Msg::Agents(found));
+        });
     }
 
     fn workspace_active_session(&self, idx: usize) -> Option<u64> {
@@ -5843,6 +5826,15 @@ impl ApplicationHandler<Msg> for Lumen {
                     w.request_redraw();
                 }
             }
+            Msg::Agents(found) => {
+                self.agent_scan_inflight = false;
+                if found != self.agents {
+                    self.agents = found;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
             Msg::Exited(id) => {
                 // A tab's shell exited: drop that tab, or its pane when it was
                 // the last tab in the pane.
@@ -5894,7 +5886,9 @@ impl ApplicationHandler<Msg> for Lumen {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        if now.duration_since(self.last_agent_scan) >= Duration::from_millis(1200) {
+        if !self.agent_scan_inflight
+            && now.duration_since(self.last_agent_scan) >= Duration::from_millis(1500)
+        {
             self.last_agent_scan = now;
             self.scan_agents();
         }
@@ -6159,6 +6153,35 @@ fn agent_from_kind(kind: &str) -> Option<AgentIcon> {
     } else {
         None
     }
+}
+
+fn detect_agents(sessions: &[(u64, u32)]) -> HashMap<u64, AgentIcon> {
+    let mut found = HashMap::new();
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,command="])
+        .output()
+    else {
+        return found;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut children: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let cmd = parts.collect::<Vec<_>>().join(" ");
+        children.entry(ppid).or_default().push((pid, cmd));
+    }
+    for (session, shell) in sessions {
+        if let Some(agent) = detect_agent(*shell, &children) {
+            found.insert(*session, agent);
+        }
+    }
+    found
 }
 
 fn detect_agent(shell: u32, children: &HashMap<u32, Vec<(u32, String)>>) -> Option<AgentIcon> {
