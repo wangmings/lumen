@@ -194,7 +194,7 @@ impl FontSet {
         }
 
         let mut builder = self.ctx.builder(font).size(px).hint(true);
-        if slot == UI_SLOT {
+        if slot == UI_SLOT && font.attributes().has_weight_variation() {
             // Match the weight of the PingFang Medium CJK companion.
             builder = builder.variations(&[("wght", 520.0_f32)]);
         }
@@ -370,6 +370,33 @@ fn load_path(path: &str, fallback: &str) -> FontData {
 }
 
 fn ui_font_path() -> Option<String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let mut dirs = vec![
+        format!("{home}/Library/Fonts"),
+        format!("{home}/.local/share/fonts"),
+        format!("{home}/.fonts"),
+        "/Library/Fonts".to_string(),
+    ];
+    #[cfg(target_os = "macos")]
+    dirs.push("/System/Library/Fonts".to_string());
+
+    // Prefer JetBrains for UI text; the system UI font is only a fallback.
+    for dir in &dirs {
+        for name in [
+            "JetBrainsMono-Medium.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "JetBrainsMapleMono-Medium.ttf",
+            "JetBrainsMapleMono-Regular.ttf",
+        ] {
+            let path = format!("{dir}/{name}");
+            if Path::new(&path).exists() {
+                return Some(path);
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         return Some("/System/Library/Fonts/SFNS.ttf".into());
