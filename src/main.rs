@@ -127,7 +127,7 @@ enum AgentKind {
 }
 
 #[derive(Clone)]
-struct SessionCard {
+struct WorkspaceCard {
     kind: AgentKind,
     title: String,
     project: String,
@@ -515,9 +515,9 @@ struct Lumen {
     blink_at: Instant,
     post: PostParams,
     hud: Option<(String, Instant)>,
-    session_cards: Vec<SessionCard>,
-    session_selected: usize,
-    session_close_hover: Option<usize>,
+    workspace_cards: Vec<WorkspaceCard>,
+    workspace_selected: usize,
+    workspace_close_hover: Option<usize>,
     files_panel: FilesPanel,
     find_panel: FindPanel,
     vault_panel: VaultPanel,
@@ -582,14 +582,14 @@ impl Lumen {
             blink_at: Instant::now() + Duration::from_millis(530),
             post: PostParams::default(),
             hud: None,
-            session_cards: vec![SessionCard {
+            workspace_cards: vec![WorkspaceCard {
                 kind: AgentKind::Codex,
                 title: "Codex".into(),
                 project: "~/repos/do-things".into(),
                 branch: "feature/onboarding".into(),
             }],
-            session_selected: 0,
-            session_close_hover: None,
+            workspace_selected: 0,
+            workspace_close_hover: None,
             files_panel: {
                 let dir = home_dir();
                 let (entries, error) = read_dir_entries(&dir);
@@ -1717,7 +1717,7 @@ impl Lumen {
             );
         }
 
-        // ---- left sidebar: agent session cards ------------------------
+        // ---- left sidebar: workspace cards ------------------------
         if layout.left_w > 0.0 {
             let margin = 8.0 * s;
             let card_w = (layout.left_w - margin * 2.0).max(1.0);
@@ -1736,10 +1736,10 @@ impl Lumen {
             ];
             let text = self.theme.sidebar_text;
 
-            let card_count = self.session_cards.len();
+            let card_count = self.workspace_cards.len();
             for i in 0..card_count {
                 let (kind, title_text, project_text, branch_text) = {
-                    let card = &self.session_cards[i];
+                    let card = &self.workspace_cards[i];
                     (
                         card.kind,
                         card.title.clone(),
@@ -1750,15 +1750,15 @@ impl Lumen {
                 if y + card_h > layout.h {
                     break;
                 }
-                let selected = i == self.session_selected;
+                let selected = i == self.workspace_selected;
                 let hovered = i == self.sidebar_hover;
                 if selected || hovered {
-                    let bg = if selected {
-                        self.theme.sidebar_item_hover
-                    } else {
-                        self.theme.tab_hover
-                    };
-                    rects.push(round([margin, y, card_w, card_h], bg, 8.0 * s));
+                    // Hover and selection share the same card background.
+                    rects.push(round(
+                        [margin, y, card_w, card_h],
+                        self.theme.workspace_selected,
+                        8.0 * s,
+                    ));
                 }
                 if selected {
                     rects.push(RectInstance {
@@ -1845,8 +1845,8 @@ impl Lumen {
 
                 // Close affordance: only on the active or hovered card.
                 if selected || hovered {
-                    let close = session_close_rect(margin, card_w, y, s);
-                    if self.session_close_hover == Some(i) {
+                    let close = workspace_close_rect(margin, card_w, y, s);
+                    if self.workspace_close_hover == Some(i) {
                         rects.push(round(close, self.theme.tab_hover, 5.0 * s));
                     }
                     self.push_icon(
@@ -1854,7 +1854,7 @@ impl Lumen {
                         Icon::X,
                         close,
                         (14.0 * s).round(),
-                        if self.session_close_hover == Some(i) {
+                        if self.workspace_close_hover == Some(i) {
                             [1.0, 1.0, 1.0, 1.0]
                         } else {
                             text_dim
@@ -2892,23 +2892,23 @@ impl Lumen {
         let margin = 8.0 * s;
         let card_w = layout.left_w - margin * 2.0;
         let mut sidebar_hover = usize::MAX;
-        let mut session_close_hover = None;
+        let mut workspace_close_hover = None;
         if layout.left_w > 0.0 && mx >= margin && mx <= layout.left_w - margin {
             let top = layout.breadcrumb_h + 8.0 * s;
             if my >= top {
                 let slot = card_h + gap;
                 let idx = ((my - top) / slot).floor() as i64;
                 let y0 = top + idx as f32 * slot;
-                if idx >= 0 && my <= y0 + card_h && (idx as usize) < self.session_cards.len() {
+                if idx >= 0 && my <= y0 + card_h && (idx as usize) < self.workspace_cards.len() {
                     let idx = idx as usize;
                     sidebar_hover = idx;
-                    let close = session_close_rect(margin, card_w, y0, s);
+                    let close = workspace_close_rect(margin, card_w, y0, s);
                     if mx >= close[0]
                         && mx <= close[0] + close[2]
                         && my >= close[1]
                         && my <= close[1] + close[3]
                     {
-                        session_close_hover = Some(idx);
+                        workspace_close_hover = Some(idx);
                     }
                 }
             }
@@ -2919,7 +2919,7 @@ impl Lumen {
             || chip_close_hover != self.chip_close_hover
             || pane_icon_hover != self.pane_icon_hover
             || sidebar_hover != self.sidebar_hover
-            || self.session_close_hover != session_close_hover
+            || self.workspace_close_hover != workspace_close_hover
             || files_hover != self.files_panel.hover
             || find_hover != self.find_panel.hover
             || vault_hover != self.vault_panel.hover
@@ -2930,7 +2930,7 @@ impl Lumen {
             self.chip_close_hover = chip_close_hover;
             self.pane_icon_hover = pane_icon_hover;
             self.sidebar_hover = sidebar_hover;
-            self.session_close_hover = session_close_hover;
+            self.workspace_close_hover = workspace_close_hover;
             self.files_panel.hover = files_hover;
             self.find_panel.hover = find_hover;
             self.vault_panel.hover = vault_hover;
@@ -3344,14 +3344,14 @@ impl Lumen {
         }
     }
 
-    fn add_session_card(&mut self) {
-        self.session_cards.push(SessionCard {
+    fn add_workspace_card(&mut self) {
+        self.workspace_cards.push(WorkspaceCard {
             kind: AgentKind::Terminal,
             title: "Terminal".into(),
             project: "~".into(),
             branch: "main".into(),
         });
-        self.session_selected = self.session_cards.len() - 1;
+        self.workspace_selected = self.workspace_cards.len() - 1;
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -3607,7 +3607,7 @@ impl Lumen {
                     match icon {
                         Icon::PanelLeft => self.sidebar_collapsed = !self.sidebar_collapsed,
                         Icon::PanelRight => self.right_collapsed = !self.right_collapsed,
-                        Icon::Plus => self.add_session_card(),
+                        Icon::Plus => self.add_workspace_card(),
                         _ => {}
                     }
                     if let Some(w) = &self.window {
@@ -3660,23 +3660,23 @@ impl Lumen {
                 let slot = card_h + gap;
                 let idx = ((my - top) / slot).floor() as i64;
                 let y0 = top + idx as f32 * slot;
-                if idx >= 0 && my <= y0 + card_h && (idx as usize) < self.session_cards.len() {
+                if idx >= 0 && my <= y0 + card_h && (idx as usize) < self.workspace_cards.len() {
                     let idx = idx as usize;
-                    let close = session_close_rect(margin, card_w, y0, layout.s);
+                    let close = workspace_close_rect(margin, card_w, y0, layout.s);
                     if mx >= close[0]
                         && mx <= close[0] + close[2]
                         && my >= close[1]
                         && my <= close[1] + close[3]
                     {
-                        self.session_cards.remove(idx);
-                        if self.session_selected >= self.session_cards.len() {
-                            self.session_selected = self.session_cards.len().saturating_sub(1);
-                        } else if self.session_selected > idx {
-                            self.session_selected -= 1;
+                        self.workspace_cards.remove(idx);
+                        if self.workspace_selected >= self.workspace_cards.len() {
+                            self.workspace_selected = self.workspace_cards.len().saturating_sub(1);
+                        } else if self.workspace_selected > idx {
+                            self.workspace_selected -= 1;
                         }
-                        self.session_close_hover = None;
+                        self.workspace_close_hover = None;
                     } else {
-                        self.session_selected = idx;
+                        self.workspace_selected = idx;
                     }
                     if let Some(w) = &self.window {
                         w.request_redraw();
@@ -4506,7 +4506,7 @@ impl ApplicationHandler<Msg> for Lumen {
     }
 }
 
-fn session_close_rect(margin: f32, card_w: f32, y: f32, s: f32) -> [f32; 4] {
+fn workspace_close_rect(margin: f32, card_w: f32, y: f32, s: f32) -> [f32; 4] {
     [margin + card_w - 26.0 * s, y + 10.0 * s, 22.0 * s, 18.0 * s]
 }
 
