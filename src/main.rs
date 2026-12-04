@@ -518,6 +518,12 @@ struct Lumen {
     workspace_cards: Vec<WorkspaceCard>,
     workspace_selected: usize,
     workspace_close_hover: Option<usize>,
+    workspace_scroll: f32,
+    workspace_scrollbar: Option<ScrollbarGeom>,
+    workspace_scroll_drag: Option<ScrollDrag>,
+    workspace_last_click: Option<(Instant, f32, f32)>,
+    workspace_scrollbar_hover: bool,
+    workspace_scrollbar_visible_until: Option<Instant>,
     files_panel: FilesPanel,
     find_panel: FindPanel,
     vault_panel: VaultPanel,
@@ -590,6 +596,12 @@ impl Lumen {
             }],
             workspace_selected: 0,
             workspace_close_hover: None,
+            workspace_scroll: 0.0,
+            workspace_scrollbar: None,
+            workspace_scroll_drag: None,
+            workspace_last_click: None,
+            workspace_scrollbar_hover: false,
+            workspace_scrollbar_visible_until: None,
             files_panel: {
                 let dir = home_dir();
                 let (entries, error) = read_dir_entries(&dir);
@@ -1727,7 +1739,17 @@ impl Lumen {
             let project_px = (13.0 * s).round();
             let small_px = (11.5 * s).round();
             let avatar = 34.0 * s;
-            let mut y = layout.breadcrumb_h + 8.0 * s;
+            let (top, viewport, content, max_scroll) = self.workspace_list_metrics(&layout);
+            let slot = card_h + gap;
+            self.workspace_scroll = self.workspace_scroll.clamp(0.0, max_scroll);
+            let display = self.workspace_scroll;
+            let text_start = texts.len();
+            let first = if slot > 0.0 {
+                (display / slot).floor() as usize
+            } else {
+                0
+            };
+            let mut y = top - (display - first as f32 * slot);
             let text_dim: [f32; 4] = [
                 self.theme.sidebar_text[0] * 0.68,
                 self.theme.sidebar_text[1] * 0.68,
@@ -1737,7 +1759,7 @@ impl Lumen {
             let text = self.theme.sidebar_text;
 
             let card_count = self.workspace_cards.len();
-            for i in 0..card_count {
+            for i in first.min(card_count)..card_count {
                 let (kind, title_text, project_text, branch_text) = {
                     let card = &self.workspace_cards[i];
                     (
@@ -1747,24 +1769,30 @@ impl Lumen {
                         card.branch.clone(),
                     )
                 };
-                if y + card_h > layout.h {
+                if y >= layout.h {
                     break;
                 }
+                // Cards scrolled past the top are cut at the viewport edge
+                // instead of being painted over the breadcrumb.
+                let clipped = y < top;
+                let draw_y = y.max(top);
+                let draw_h = (y + card_h - draw_y).max(0.0);
+                let radius = if clipped { 0.0 } else { 8.0 * s };
                 let selected = i == self.workspace_selected;
                 let hovered = i == self.sidebar_hover;
                 if selected || hovered {
                     // Hover and selection share the same card background.
                     rects.push(round(
-                        [margin, y, card_w, card_h],
+                        [margin, draw_y, card_w, draw_h],
                         self.theme.workspace_selected,
-                        8.0 * s,
+                        radius,
                     ));
                 }
                 if selected {
                     rects.push(RectInstance {
-                        rect: [margin, y, card_w, card_h],
+                        rect: [margin, draw_y, card_w, draw_h],
                         color: [0.0; 4],
-                        params: [8.0 * s, 1.0 * s, 0.0, 0.0],
+                        params: [radius, 1.0 * s, 0.0, 0.0],
                         border_color: self.theme.tabbar_line,
                     });
                 }
@@ -1772,6 +1800,7 @@ impl Lumen {
                 // Agent avatar.
                 let ax = margin + 12.0 * s;
                 let ay = y + 12.0 * s;
+                let avatar_visible = ay >= top;
                 let (avatar_bg, icon, icon_color) = match kind {
                     AgentKind::Claude => {
                         ([0.85, 0.47, 0.34, 1.0], Icon::Sun, [1.0, 0.97, 0.94, 1.0])
@@ -1779,14 +1808,16 @@ impl Lumen {
                     AgentKind::Codex => ([0.07, 0.07, 0.08, 1.0], Icon::Hexagon, [1.0; 4]),
                     AgentKind::Terminal => ([0.07, 0.07, 0.08, 1.0], Icon::TerminalPlain, [1.0; 4]),
                 };
-                rects.push(round([ax, ay, avatar, avatar], avatar_bg, avatar * 0.5));
-                self.push_icon(
-                    &mut texts,
-                    icon,
-                    [ax, ay, avatar, avatar],
-                    (18.0 * s).round(),
-                    icon_color,
-                );
+                if avatar_visible {
+                    rects.push(round([ax, ay, avatar, avatar], avatar_bg, avatar * 0.5));
+                    self.push_icon(
+                        &mut texts,
+                        icon,
+                        [ax, ay, avatar, avatar],
+                        (18.0 * s).round(),
+                        icon_color,
+                    );
+                }
 
                 let tx = ax + avatar + 10.0 * s;
                 let text_x = tx;
@@ -1844,7 +1875,7 @@ impl Lumen {
                 );
 
                 // Close affordance: only on the active or hovered card.
-                if selected || hovered {
+                if (selected || hovered) && y + 10.0 * s >= top {
                     let close = workspace_close_rect(margin, card_w, y, s);
                     if self.workspace_close_hover == Some(i) {
                         rects.push(round(close, self.theme.tab_hover, 5.0 * s));
@@ -1863,6 +1894,52 @@ impl Lumen {
                 }
 
                 y += card_h + gap;
+            }
+
+            // Clip card text/icon glyphs to the list viewport.
+            clip_texts_rect(&mut texts, text_start, 0.0, top, layout.left_w, layout.h);
+
+            // Card list scrollbar: same behaviour as the terminal one, shown
+            // while hovering, dragging or recently scrolled.
+            let interactive =
+                self.workspace_scrollbar_hover || self.workspace_scroll_drag.is_some();
+            let active = interactive
+                || self
+                    .workspace_scrollbar_visible_until
+                    .is_some_and(|until| until > Instant::now());
+            if max_scroll > 0.0 && active {
+                // Fixed width: hovering only changes the thumb colour.
+                let bar_w = (4.0 * s).max(3.0);
+                // Flush with the sidebar's right edge, like the terminal bar.
+                let bar_x = layout.left_w - bar_w;
+                let track_y = top;
+                let thumb_h = (viewport * viewport / content).clamp(24.0 * s, viewport);
+                let frac = (self.workspace_scroll / max_scroll).clamp(0.0, 1.0);
+                let thumb_y = track_y + (viewport - thumb_h) * frac;
+                rects.push(round(
+                    [bar_x, track_y, bar_w, viewport],
+                    self.theme.scrollbar_track,
+                    bar_w * 0.5,
+                ));
+                rects.push(round(
+                    [bar_x, thumb_y, bar_w, thumb_h],
+                    if interactive {
+                        self.theme.scrollbar_thumb_hover
+                    } else {
+                        self.theme.scrollbar_thumb
+                    },
+                    bar_w * 0.5,
+                ));
+                self.workspace_scrollbar = Some(ScrollbarGeom {
+                    track_y,
+                    track_h: viewport,
+                    thumb_y,
+                    thumb_h,
+                    total: content,
+                    visible: viewport,
+                });
+            } else {
+                self.workspace_scrollbar = None;
             }
         }
 
@@ -2897,8 +2974,9 @@ impl Lumen {
             let top = layout.breadcrumb_h + 8.0 * s;
             if my >= top {
                 let slot = card_h + gap;
-                let idx = ((my - top) / slot).floor() as i64;
-                let y0 = top + idx as f32 * slot;
+                let scroll = self.workspace_scroll_offset(&layout);
+                let idx = ((my - top + scroll) / slot).floor() as i64;
+                let y0 = top + idx as f32 * slot - scroll;
                 if idx >= 0 && my <= y0 + card_h && (idx as usize) < self.workspace_cards.len() {
                     let idx = idx as usize;
                     sidebar_hover = idx;
@@ -2913,6 +2991,17 @@ impl Lumen {
                 }
             }
         }
+        let workspace_scrollbar_hover = if layout.left_w > 0.0 {
+            let (top, viewport, _, max) = self.workspace_list_metrics(&layout);
+            let slot = 92.0 * s;
+            (max / slot).floor() * slot > 0.0
+                && mx >= layout.left_w - 18.0 * s
+                && mx <= layout.left_w
+                && my >= top
+                && my <= top + viewport
+        } else {
+            false
+        };
         if icon_hover != self.icon_hover
             || right_hover != self.right_hover
             || chip_hover != self.chip_hover
@@ -2920,6 +3009,7 @@ impl Lumen {
             || pane_icon_hover != self.pane_icon_hover
             || sidebar_hover != self.sidebar_hover
             || self.workspace_close_hover != workspace_close_hover
+            || self.workspace_scrollbar_hover != workspace_scrollbar_hover
             || files_hover != self.files_panel.hover
             || find_hover != self.find_panel.hover
             || vault_hover != self.vault_panel.hover
@@ -2931,6 +3021,7 @@ impl Lumen {
             self.pane_icon_hover = pane_icon_hover;
             self.sidebar_hover = sidebar_hover;
             self.workspace_close_hover = workspace_close_hover;
+            self.workspace_scrollbar_hover = workspace_scrollbar_hover;
             self.files_panel.hover = files_hover;
             self.find_panel.hover = find_hover;
             self.vault_panel.hover = vault_hover;
@@ -3073,6 +3164,69 @@ impl Lumen {
         let top = layout.focus_y + layout.pad_t;
         let bottom = layout.focus_bottom;
         x >= edge - (SCROLLBAR_W_MAX + 4.0) * layout.s && x <= edge && y >= top && y <= bottom
+    }
+
+    fn workspace_list_metrics(&self, layout: &Layout) -> (f32, f32, f32, f32) {
+        let s = layout.s;
+        let top = layout.breadcrumb_h + 8.0 * s;
+        let slot = 92.0 * s;
+        let gap = 8.0 * s;
+        let viewport = (layout.h - 8.0 * s - top).max(1.0);
+        let content = (self.workspace_cards.len() as f32 * slot - gap).max(0.0);
+        (top, viewport, content, (content - viewport).max(0.0))
+    }
+
+    fn workspace_scroll_offset(&self, layout: &Layout) -> f32 {
+        let (_, _, _, max) = self.workspace_list_metrics(layout);
+        self.workspace_scroll.clamp(0.0, max)
+    }
+
+    fn try_begin_workspace_scrollbar_drag(&mut self, layout: &Layout, x: f32, y: f32) -> bool {
+        let Some(g) = self.workspace_scrollbar else {
+            return false;
+        };
+        let s = layout.s;
+        if x < layout.left_w - 16.0 * s
+            || x > layout.left_w
+            || y < g.track_y
+            || y > g.track_y + g.track_h
+        {
+            return false;
+        }
+        let on_thumb = y >= g.thumb_y && y <= g.thumb_y + g.thumb_h;
+        let grab = if on_thumb {
+            y - g.thumb_y
+        } else {
+            g.thumb_h * 0.5
+        };
+        self.workspace_scroll_drag = Some(ScrollDrag { grab });
+        self.workspace_scrollbar_visible_until = Some(Instant::now() + Duration::from_millis(1200));
+        if !on_thumb {
+            self.apply_workspace_scrollbar_y(y, grab);
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+        true
+    }
+
+    fn apply_workspace_scrollbar_y(&mut self, y: f32, grab: f32) {
+        let Some(g) = self.workspace_scrollbar else {
+            return;
+        };
+        let max = (g.total - g.visible).max(0.0);
+        if max <= 0.0 {
+            return;
+        }
+        let travel = (g.track_h - g.thumb_h).max(1.0);
+        let top = (y - g.track_y - grab).clamp(0.0, travel);
+        let raw = top / travel * max;
+        // Keep the raw offset (the draw snaps it to whole cards).
+        self.workspace_scroll = raw.clamp(0.0, max);
+        self.workspace_scrollbar_visible_until = Some(Instant::now() + Duration::from_millis(1200));
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
     }
 
     fn try_begin_scrollbar_drag(&mut self, layout: &Layout, x: f32, y: f32) -> bool {
@@ -3352,6 +3506,10 @@ impl Lumen {
             branch: "main".into(),
         });
         self.workspace_selected = self.workspace_cards.len() - 1;
+        let layout = self.layout();
+        let (_, _, _, max) = self.workspace_list_metrics(&layout);
+        self.workspace_scroll = max;
+        self.workspace_scrollbar_visible_until = Some(Instant::now() + Duration::from_millis(1200));
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -3560,6 +3718,9 @@ impl Lumen {
         if self.try_begin_scrollbar_drag(&layout, mx, my) {
             return;
         }
+        if self.try_begin_workspace_scrollbar_drag(&layout, mx, my) {
+            return;
+        }
         if let Some(side) = self.divider_at(&layout, mx, my) {
             let start_width = match side {
                 Side::Left => self.left_width.unwrap_or(LEFT_W),
@@ -3667,9 +3828,11 @@ impl Lumen {
             if mx >= margin && mx <= layout.left_w - margin && my >= layout.breadcrumb_h {
                 let top = layout.breadcrumb_h + 8.0 * layout.s;
                 let slot = card_h + gap;
-                let idx = ((my - top) / slot).floor() as i64;
-                let y0 = top + idx as f32 * slot;
+                let scroll = self.workspace_scroll_offset(&layout);
+                let idx = ((my - top + scroll) / slot).floor() as i64;
+                let y0 = top + idx as f32 * slot - scroll;
                 if idx >= 0 && my <= y0 + card_h && (idx as usize) < self.workspace_cards.len() {
+                    self.workspace_last_click = None;
                     let idx = idx as usize;
                     let close = workspace_close_rect(margin, card_w, y0, layout.s);
                     if mx >= close[0]
@@ -3689,6 +3852,22 @@ impl Lumen {
                     }
                     if let Some(w) = &self.window {
                         w.request_redraw();
+                    }
+                } else {
+                    // Double-clicking empty space creates a new card.
+                    let now = Instant::now();
+                    let double = matches!(
+                        self.workspace_last_click,
+                        Some((t, lx, ly))
+                            if now.duration_since(t) < Duration::from_millis(400)
+                                && (mx - lx).abs() < 6.0 * layout.s
+                                && (my - ly).abs() < 6.0 * layout.s
+                    );
+                    if double {
+                        self.workspace_last_click = None;
+                        self.add_workspace_card();
+                    } else {
+                        self.workspace_last_click = Some((now, mx, my));
                     }
                 }
             }
@@ -3787,6 +3966,32 @@ impl Lumen {
         let s = layout.s;
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
+        if layout.left_w > 0.0 && mx < layout.left_w {
+            let (_, _, _, max) = self.workspace_list_metrics(&layout);
+            let slot = 92.0 * s;
+            if max > 0.0 {
+                let delta_px = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        let d = if x.abs() > y.abs() { x } else { y };
+                        d * slot
+                    }
+                    MouseScrollDelta::PixelDelta(p) => {
+                        if p.x.abs() > p.y.abs() {
+                            p.x as f32
+                        } else {
+                            p.y as f32
+                        }
+                    }
+                };
+                self.workspace_scroll = (self.workspace_scroll - delta_px).clamp(0.0, max);
+                self.workspace_scrollbar_visible_until =
+                    Some(Instant::now() + Duration::from_millis(1200));
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
         if layout.right_w > 0.0 && mx >= layout.center_x + layout.center_w {
             let top = right_list_top(self.right_selected, s, layout.breadcrumb_h);
             let row_h = right_row_height(self.right_selected, s);
@@ -4196,6 +4401,7 @@ impl ApplicationHandler<Msg> for Lumen {
                 self.selection = None;
                 self.press_cell = None;
                 self.scroll_drag = None;
+                self.workspace_scroll_drag = None;
                 self.sidebar_drag = None;
                 self.pane_drag = None;
                 self.divider_hover = None;
@@ -4233,6 +4439,7 @@ impl ApplicationHandler<Msg> for Lumen {
                 self.focused = f;
                 self.press_cell = None;
                 self.scroll_drag = None;
+                self.workspace_scroll_drag = None;
                 self.sidebar_drag = None;
                 self.pane_drag = None;
                 self.divider_hover = None;
@@ -4248,6 +4455,10 @@ impl ApplicationHandler<Msg> for Lumen {
                 let layout = self.layout();
                 if self.sidebar_drag.is_some() {
                     self.apply_sidebar_drag(&layout, position.x as f32);
+                    return;
+                }
+                if let Some(drag) = self.workspace_scroll_drag {
+                    self.apply_workspace_scrollbar_y(position.y as f32, drag.grab);
                     return;
                 }
                 if let Some(drag) = self.scroll_drag {
@@ -4329,6 +4540,12 @@ impl ApplicationHandler<Msg> for Lumen {
                     return;
                 }
                 if self.scroll_drag.take().is_some() {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                if self.workspace_scroll_drag.take().is_some() {
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
