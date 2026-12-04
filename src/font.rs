@@ -21,7 +21,14 @@ pub const COPY_ALIGN: u32 = 256;
 const ICON_SLOT: usize = 4;
 const UI_SLOT: usize = 5;
 const UI_CJK_SLOT: usize = 6;
-const EMOJI_SLOT: usize = 7;
+
+struct LoadedFonts {
+    bytes: Vec<FontData>,
+    faces: Vec<usize>,
+    emoji_slot: Option<usize>,
+    symbols_slot: Option<usize>,
+    fallback_slot: Option<usize>,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Glyph {
@@ -175,6 +182,8 @@ pub struct FontSet {
     atlas: Atlas,
     color_atlas: ColorAtlas,
     emoji_slot: Option<usize>,
+    symbols_slot: Option<usize>,
+    fallback_slot: Option<usize>,
     /// Terminal face size in physical pixels.
     pub px: f32,
     pub cell_w: f32,
@@ -187,12 +196,19 @@ pub struct FontSet {
 
 impl FontSet {
     pub fn new(scale: f32) -> Self {
-        let (bytes, faces) = load_fonts();
-        let emoji_slot = (bytes.len() > EMOJI_SLOT).then_some(EMOJI_SLOT);
+        let LoadedFonts {
+            bytes,
+            faces,
+            emoji_slot,
+            symbols_slot,
+            fallback_slot,
+        } = load_fonts();
         let mut set = Self {
             bytes,
             faces,
             emoji_slot,
+            symbols_slot,
+            fallback_slot,
             ctx: ScaleContext::new(),
             glyphs: HashMap::new(),
             color_glyphs: HashMap::new(),
@@ -268,9 +284,37 @@ impl FontSet {
     }
 
     /// Rasterise (or fetch) a glyph at `px` physical pixels.
+    ///
+    /// Resolution order: the requested weight of the primary face (JetBrains
+    /// Maple Mono), then Symbols Nerd Font Mono, then SF Mono, then the CJK
+    /// face (PingFang SC), and finally the colour emoji face.
     pub fn glyph(&mut self, style: u8, ch: char, px: f32) -> Option<Glyph> {
         let slot = style.min(self.bytes.len().saturating_sub(1) as u8) as usize;
-        self.glyph_slot(slot, ch, px)
+        if let Some(g) = self.glyph_slot(slot, ch, px) {
+            if g.w > 0.0 {
+                return Some(g);
+            }
+        }
+        if let Some(symbols) = self.symbols_slot {
+            if let Some(g) = self.glyph_slot(symbols, ch, px) {
+                if g.w > 0.0 {
+                    return Some(g);
+                }
+            }
+        }
+        if let Some(fallback) = self.fallback_slot {
+            if let Some(g) = self.glyph_slot(fallback, ch, px) {
+                if g.w > 0.0 {
+                    return Some(g);
+                }
+            }
+        }
+        if let Some(g) = self.glyph_slot(UI_CJK_SLOT, ch, px) {
+            if g.w > 0.0 {
+                return Some(g);
+            }
+        }
+        self.emoji_glyph(ch, px)
     }
 
     fn glyph_slot(&mut self, slot: usize, ch: char, px: f32) -> Option<Glyph> {
@@ -577,6 +621,43 @@ fn ui_font_path() -> Option<String> {
     None
 }
 
+fn symbols_font(home: &str) -> Option<String> {
+    for dir in [
+        format!("{home}/Library/Fonts"),
+        "/Library/Fonts".to_string(),
+    ] {
+        let path = format!("{dir}/SymbolsNerdFontMono-Regular.ttf");
+        if Path::new(&path).exists() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn fallback_mono_font() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        return Some("/System/Library/Fonts/SFNSMono.ttf".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return Some("C:/Windows/Fonts/consola.ttf".into());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for p in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        ] {
+            if Path::new(p).exists() {
+                return Some(p.into());
+            }
+        }
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 fn emoji_font() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -640,7 +721,7 @@ fn ui_cjk_font() -> Option<(String, usize)> {
     None
 }
 
-fn load_fonts() -> (Vec<FontData>, Vec<usize>) {
+fn load_fonts() -> LoadedFonts {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
@@ -732,11 +813,25 @@ fn load_fonts() -> (Vec<FontData>, Vec<usize>) {
             ui_cjk,
         ];
         let mut faces = vec![0, 0, 0, 0, 0, 0, ui_cjk_face];
-        if let Some(path) = emoji_font().filter(|p| Path::new(p).exists()) {
+
+        let mut push_extra = |path: String| -> Option<usize> {
+            if !Path::new(&path).exists() {
+                return None;
+            }
             bytes.push(load_path(&path, &regular));
             faces.push(0);
-        }
-        return (bytes, faces);
+            Some(bytes.len() - 1)
+        };
+        let emoji_slot = emoji_font().and_then(&mut push_extra);
+        let symbols_slot = symbols_font(&home).and_then(&mut push_extra);
+        let fallback_slot = fallback_mono_font().and_then(&mut push_extra);
+        return LoadedFonts {
+            bytes,
+            faces,
+            emoji_slot,
+            symbols_slot,
+            fallback_slot,
+        };
     }
     panic!("no usable monospace font found");
 }
