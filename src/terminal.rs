@@ -315,6 +315,26 @@ impl Terminal {
         }
     }
 
+    /// Raw current working directory reported by the shell (OSC 7 / OSC 9 /
+    /// OSC 1337), stored verbatim by the VT core.
+    pub fn pwd(&self) -> Option<String> {
+        unsafe {
+            let mut s = ffi::GhosttyString {
+                ptr: std::ptr::null(),
+                len: 0,
+            };
+            if ffi::ghostty_terminal_get(self.term, ffi::DATA_PWD, &mut s as *mut _ as *mut c_void)
+                == ffi::SUCCESS
+                && s.len > 0
+                && !s.ptr.is_null()
+            {
+                let bytes = std::slice::from_raw_parts(s.ptr, s.len);
+                return Some(String::from_utf8_lossy(bytes).into_owned());
+            }
+            None
+        }
+    }
+
     pub fn app_cursor(&self) -> bool {
         self.mode(ffi::MODE_CURSOR_KEYS)
     }
@@ -577,6 +597,7 @@ mod ffi {
     pub const DATA_CURSOR_X: c_int = 3;
     pub const DATA_CURSOR_Y: c_int = 4;
     pub const DATA_TITLE: c_int = 12;
+    pub const DATA_PWD: c_int = 13;
     pub const DATA_MOUSE_TRACKING: c_int = 11;
     pub const DATA_SCROLLBAR: c_int = 9;
     pub const DATA_VIEWPORT_ACTIVE: c_int = 32;

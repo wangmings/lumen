@@ -125,6 +125,7 @@ enum SplitDir {
 enum AgentKind {
     #[allow(dead_code)]
     Claude,
+    #[allow(dead_code)]
     Codex,
     Terminal,
 }
@@ -591,11 +592,12 @@ impl Lumen {
             blink_at: Instant::now() + Duration::from_millis(530),
             post: PostParams::default(),
             hud: None,
+            // A fresh launch starts with one workspace card.
             workspace_cards: vec![WorkspaceCard {
-                kind: AgentKind::Codex,
-                title: "Codex".into(),
-                project: "~/repos/do-things".into(),
-                branch: "feature/onboarding".into(),
+                kind: AgentKind::Terminal,
+                title: "Terminal".into(),
+                project: "~".into(),
+                branch: "main".into(),
             }],
             workspace_selected: 0,
             workspace_close_hover: None,
@@ -1764,7 +1766,7 @@ impl Lumen {
 
             let card_count = self.workspace_cards.len();
             for i in first.min(card_count)..card_count {
-                let (kind, title_text, project_text, branch_text) = {
+                let (kind, mut title_text, mut project_text, mut branch_text) = {
                     let card = &self.workspace_cards[i];
                     (
                         card.kind,
@@ -1773,6 +1775,15 @@ impl Lumen {
                         card.branch.clone(),
                     )
                 };
+                // The first card follows the first shell: its working
+                // directory and git branch are read live.
+                if i == 0 {
+                    if let Some(cwd) = self.workspace_shell_cwd() {
+                        title_text = workspace_title(&cwd);
+                        project_text = display_workspace_path(&cwd);
+                        branch_text = git_branch(&cwd).unwrap_or_default();
+                    }
+                }
                 if y >= layout.h {
                     break;
                 }
@@ -1856,27 +1867,29 @@ impl Lumen {
                     text_dim,
                 );
 
-                let branch_base = y + 49.0 * s + self.font.ui_ascent_at(small_px);
-                self.push_icon(
-                    &mut texts,
-                    Icon::GitBranch,
-                    [tx, y + 48.0 * s, 9.0 * s, 18.0 * s],
-                    (9.0 * s).round(),
-                    text_dim,
-                );
-                let branch_x = tx + 11.0 * s;
-                let branch_w = (margin + card_w - 12.0 * s - branch_x).max(0.0);
-                let branch = self.fit_label(&branch_text, small_px, branch_w);
-                push_text(
-                    &mut self.font,
-                    &mut texts,
-                    0,
-                    &branch,
-                    branch_x.round(),
-                    branch_base.round(),
-                    small_px,
-                    text_dim,
-                );
+                if !branch_text.is_empty() {
+                    let branch_base = y + 49.0 * s + self.font.ui_ascent_at(small_px);
+                    self.push_icon(
+                        &mut texts,
+                        Icon::GitBranch,
+                        [tx, y + 48.0 * s, 9.0 * s, 18.0 * s],
+                        (9.0 * s).round(),
+                        text_dim,
+                    );
+                    let branch_x = tx + 11.0 * s;
+                    let branch_w = (margin + card_w - 12.0 * s - branch_x).max(0.0);
+                    let branch = self.fit_label(&branch_text, small_px, branch_w);
+                    push_text(
+                        &mut self.font,
+                        &mut texts,
+                        0,
+                        &branch,
+                        branch_x.round(),
+                        branch_base.round(),
+                        small_px,
+                        text_dim,
+                    );
+                }
 
                 // Close affordance: only on the active or hovered card.
                 if (selected || hovered) && y + 9.0 * s >= top {
@@ -2242,8 +2255,6 @@ impl Lumen {
                                 let g = self
                                     .font
                                     .glyph(style, ch, self.font.px)
-                                    .filter(|g| g.w > 0.0)
-                                    .or_else(|| self.font.emoji_glyph(ch, self.font.px))
                                     .filter(|g| g.w > 0.0);
                                 if let Some(g) = g {
                                     let inst = TextInstance {
@@ -2418,12 +2429,7 @@ impl Lumen {
                 let mut x = start_x;
                 for ch in self.preedit.chars() {
                     if ch != ' ' {
-                        let g = self
-                            .font
-                            .glyph(0, ch, self.font.px)
-                            .filter(|g| g.w > 0.0)
-                            .or_else(|| self.font.emoji_glyph(ch, self.font.px))
-                            .filter(|g| g.w > 0.0);
+                        let g = self.font.glyph(0, ch, self.font.px).filter(|g| g.w > 0.0);
                         if let Some(g) = g {
                             let inst = TextInstance {
                                 rect: [(x + g.left).round(), (baseline - g.top).round(), g.w, g.h],
@@ -3533,6 +3539,16 @@ impl Lumen {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+
+    /// Working directory of the active shell (the focused pane's tab), as
+    /// reported by its terminal (OSC 7 from the zsh integration).
+    fn workspace_shell_cwd(&self) -> Option<PathBuf> {
+        let tab = self.focused_tab()?;
+        tab.session
+            .terminal
+            .pwd()
+            .and_then(|raw| parse_pwd_uri(&raw))
     }
 
     fn sync_files_to_cwd(&mut self) {
@@ -4859,6 +4875,114 @@ fn shorten_path(path: &Path) -> String {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
     }
+}
+
+/// Parse the value reported for the terminal pwd: `file://host/path` or a
+/// plain path, with optional percent-encoding.
+fn parse_pwd_uri(raw: &str) -> Option<PathBuf> {
+    let path = if let Some(rest) = raw.strip_prefix("file://") {
+        let idx = rest.find('/')?;
+        &rest[idx..]
+    } else {
+        raw
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(path.len());
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Card title for a working directory: inside a git project the project root
+/// name is kept (so subdirectories still read `lumen`); outside a project the
+/// last path component is used, and the home directory reads `home`.
+fn workspace_title(path: &Path) -> String {
+    if path == home_dir() {
+        return "home".into();
+    }
+    let name_from = |p: &Path| {
+        p.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.display().to_string())
+    };
+    if let Some(root) = git_root(path) {
+        return name_from(&root);
+    }
+    name_from(path)
+}
+
+/// Repository root (the directory containing `.git`) for `dir`, if any.
+fn git_root(dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.join(".git").exists() {
+            return Some(d.to_path_buf());
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Format a path relative to the home directory (`~`, `~/repos/x`).
+fn display_workspace_path(path: &Path) -> String {
+    let home = home_dir();
+    if let Ok(rest) = path.strip_prefix(&home) {
+        if rest.as_os_str().is_empty() {
+            return "~".into();
+        }
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
+/// Current git branch for `dir`, walking up until a `.git` entry is found.
+/// Returns `None` outside a repository.
+fn git_branch(dir: &Path) -> Option<String> {
+    let root = git_root(dir)?;
+    let dot = root.join(".git");
+    let git_dir = if dot.is_dir() {
+        dot
+    } else {
+        let text = std::fs::read_to_string(&dot).ok()?;
+        let p = text.trim().strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(p);
+        if p.is_absolute() {
+            p
+        } else {
+            root.join(p)
+        }
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(r) = head.strip_prefix("ref: refs/heads/") {
+        return Some(r.to_string());
+    }
+    if let Some(r) = head.strip_prefix("ref: ") {
+        return Some(r.rsplit('/').next().unwrap_or(r).to_string());
+    }
+    Some(head.chars().take(7).collect())
 }
 
 fn shell_cwd(pid: u32) -> Option<PathBuf> {

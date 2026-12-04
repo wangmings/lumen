@@ -22,6 +22,15 @@ _lumen_preexec() {
     builtin printf '\e]133;C\a'
 }
 
+# Report the shell working directory (OSC 7) so the terminal can track it
+# for the workspace card (path + git branch).
+_lumen_report_pwd() {
+    builtin emulate -L zsh -o no_aliases
+    builtin printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$PWD"
+}
+
 builtin autoload -Uz add-zsh-hook
 add-zsh-hook precmd _lumen_precmd
 add-zsh-hook preexec _lumen_preexec
+add-zsh-hook chpwd _lumen_report_pwd
+add-zsh-hook precmd _lumen_report_pwd
