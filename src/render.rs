@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::font::{GlyphUpload, ATLAS_SIZE, COPY_ALIGN};
+use crate::font::{ColorUpload, GlyphUpload, ATLAS_SIZE, COLOR_ATLAS_SIZE, COPY_ALIGN};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -71,6 +71,7 @@ pub struct Renderer {
 
     rect_pipeline: wgpu::RenderPipeline,
     text_pipeline: wgpu::RenderPipeline,
+    color_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
 
     screen_buf: wgpu::Buffer,
@@ -79,6 +80,8 @@ pub struct Renderer {
 
     atlas_tex: wgpu::Texture,
     atlas_bg: wgpu::BindGroup,
+    color_tex: wgpu::Texture,
+    color_bg: wgpu::BindGroup,
 
     post_layout: wgpu::BindGroupLayout,
     post_sampler: wgpu::Sampler,
@@ -190,6 +193,10 @@ impl Renderer {
         let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("text-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/text.wgsl").into()),
+        });
+        let color_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("text-color-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/text_color.wgsl").into()),
         });
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post-shader"),
@@ -308,6 +315,46 @@ impl Renderer {
                 },
             ],
         });
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("color-glyph-atlas"),
+            size: wgpu::Extent3d {
+                width: COLOR_ATLAS_SIZE,
+                height: COLOR_ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let color_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("color-atlas-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let color_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("color-atlas-bg"),
+            layout: &text_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: screen_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&color_sampler),
+                },
+            ],
+        });
+
         // The text pipeline layout must be derived from the same layout object
         // as the bind group, otherwise wgpu rejects it at draw time.
         let text_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -335,6 +382,40 @@ impl Renderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &text_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: scene_format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let color_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("text-color-pipeline"),
+            layout: Some(&text_layout),
+            vertex: wgpu::VertexState {
+                module: &color_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<TextInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4,
+                        1 => Float32x4,
+                        2 => Float32x4
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &color_shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -433,12 +514,15 @@ impl Renderer {
             config,
             rect_pipeline,
             text_pipeline,
+            color_pipeline,
             post_pipeline,
             screen_buf,
             screen_bg,
             post_buf,
             atlas_tex,
             atlas_bg,
+            color_tex,
+            color_bg,
             post_layout,
             post_sampler,
             scene_tex: None,
@@ -544,17 +628,48 @@ impl Renderer {
         }
     }
 
+    pub fn upload_color_glyphs(&mut self, uploads: Vec<ColorUpload>) {
+        for g in uploads {
+            let stride = (g.width * 4).div_ceil(COPY_ALIGN) * COPY_ALIGN;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.color_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: g.x,
+                        y: g.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &g.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(g.height),
+                },
+                wgpu::Extent3d {
+                    width: g.width,
+                    height: g.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
     pub fn render(
         &mut self,
         bg: [f32; 4],
         rects: &[RectInstance],
         texts: &[TextInstance],
+        color_texts: &[TextInstance],
         overlay_rects: &[RectInstance],
         overlay_texts: &[TextInstance],
         post: PostParams,
     ) {
         if rects.is_empty()
             && texts.is_empty()
+            && color_texts.is_empty()
             && overlay_rects.is_empty()
             && overlay_texts.is_empty()
         {
@@ -578,6 +693,7 @@ impl Renderer {
 
         let rect_buf = instance_buffer(&self.device, "rect-instances", rects);
         let text_buf = instance_buffer(&self.device, "text-instances", texts);
+        let color_buf = instance_buffer(&self.device, "color-text-instances", color_texts);
         let overlay_rect_buf =
             instance_buffer(&self.device, "overlay-rect-instances", overlay_rects);
         let overlay_text_buf =
@@ -634,6 +750,12 @@ impl Renderer {
                 pass.set_bind_group(0, &self.atlas_bg, &[]);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..6, 0..texts.len() as u32);
+            }
+            if let Some(buf) = &color_buf {
+                pass.set_pipeline(&self.color_pipeline);
+                pass.set_bind_group(0, &self.color_bg, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..6, 0..color_texts.len() as u32);
             }
             // Overlays (menus, toasts) are drawn after the terminal text so
             // they stay opaque on top of everything behind them.

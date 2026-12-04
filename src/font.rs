@@ -9,16 +9,19 @@ use std::ops::Deref;
 use std::path::Path;
 
 use memmap2::{Mmap, MmapOptions};
-use swash::scale::{Render, ScaleContext, Source};
+use swash::scale::image::Content;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::FontRef;
 
 pub const ATLAS_SIZE: u32 = 4096;
+pub const COLOR_ATLAS_SIZE: u32 = 2048;
 pub const COPY_ALIGN: u32 = 256;
 
 /// Glyph font slots stored in `FontSet::bytes`.
 const ICON_SLOT: usize = 4;
 const UI_SLOT: usize = 5;
 const UI_CJK_SLOT: usize = 6;
+const EMOJI_SLOT: usize = 7;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Glyph {
@@ -30,6 +33,8 @@ pub struct Glyph {
     pub left: f32,
     /// Offset from the baseline up to the bitmap's top edge.
     pub top: f32,
+    /// True when the glyph lives in the colour (RGBA) atlas.
+    pub color: bool,
 }
 
 impl Glyph {
@@ -39,6 +44,7 @@ impl Glyph {
         h: 0.0,
         left: 0.0,
         top: 0.0,
+        color: false,
     };
 }
 
@@ -49,6 +55,86 @@ pub struct GlyphUpload {
     pub height: u32,
     /// Rows padded to `COPY_ALIGN` bytes (wgpu's copy row alignment).
     pub data: Vec<u8>,
+}
+
+pub struct ColorUpload {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// RGBA rows padded to `COPY_ALIGN` bytes.
+    pub data: Vec<u8>,
+}
+
+struct ColorAtlas {
+    x: u32,
+    y: u32,
+    row_h: u32,
+    pending: Vec<ColorUpload>,
+    full: bool,
+}
+
+impl ColorAtlas {
+    fn new() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            row_h: 0,
+            pending: Vec::new(),
+            full: false,
+        }
+    }
+
+    fn pack(&mut self, w: u32, h: u32, data: &[u8]) -> Option<Packed> {
+        if self.full {
+            return None;
+        }
+        if w + 1 > COLOR_ATLAS_SIZE {
+            return None;
+        }
+        if self.x + w + 1 > COLOR_ATLAS_SIZE {
+            self.x = 0;
+            self.y += self.row_h + 1;
+            self.row_h = 0;
+        }
+        if self.y + h + 1 > COLOR_ATLAS_SIZE {
+            self.full = true;
+            eprintln!("colour glyph atlas exhausted; further emoji will be skipped");
+            return None;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += w + 1;
+        self.row_h = self.row_h.max(h);
+
+        let stride = (w * 4).div_ceil(COPY_ALIGN) * COPY_ALIGN;
+        let mut padded = vec![0u8; (stride * h) as usize];
+        for row in 0..h {
+            let src = (row * w * 4) as usize;
+            let dst = (row * stride) as usize;
+            let n = (w * 4) as usize;
+            if src + n <= data.len() {
+                padded[dst..dst + n].copy_from_slice(&data[src..src + n]);
+            }
+        }
+        self.pending.push(ColorUpload {
+            x,
+            y,
+            width: w,
+            height: h,
+            data: padded,
+        });
+
+        let s = COLOR_ATLAS_SIZE as f32;
+        Some(Packed {
+            uv: [
+                x as f32 / s,
+                y as f32 / s,
+                (x + w) as f32 / s,
+                (y + h) as f32 / s,
+            ],
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -84,8 +170,11 @@ pub struct FontSet {
     faces: Vec<usize>,
     ctx: ScaleContext,
     glyphs: HashMap<(u8, u16, u16), Glyph>,
+    color_glyphs: HashMap<(u16, u16), Glyph>,
     metrics: HashMap<(u8, u16), StyleMetrics>,
     atlas: Atlas,
+    color_atlas: ColorAtlas,
+    emoji_slot: Option<usize>,
     /// Terminal face size in physical pixels.
     pub px: f32,
     pub cell_w: f32,
@@ -99,13 +188,17 @@ pub struct FontSet {
 impl FontSet {
     pub fn new(scale: f32) -> Self {
         let (bytes, faces) = load_fonts();
+        let emoji_slot = (bytes.len() > EMOJI_SLOT).then_some(EMOJI_SLOT);
         let mut set = Self {
             bytes,
             faces,
+            emoji_slot,
             ctx: ScaleContext::new(),
             glyphs: HashMap::new(),
+            color_glyphs: HashMap::new(),
             metrics: HashMap::new(),
             atlas: Atlas::new(),
+            color_atlas: ColorAtlas::new(),
             px: 0.0,
             cell_w: 0.0,
             cell_h: 0.0,
@@ -221,9 +314,71 @@ impl FontSet {
             h: h as f32,
             left: image.placement.left as f32,
             top: image.placement.top as f32,
+            color: false,
         };
         self.glyphs.insert(key, g);
         Some(g)
+    }
+
+    /// Colour glyph (emoji) from the emoji face, rendered into the RGBA
+    /// atlas. Returns `None` when no emoji font is available.
+    pub fn emoji_glyph(&mut self, ch: char, px: f32) -> Option<Glyph> {
+        let slot = self.emoji_slot?;
+        let px = px.round().clamp(8.0, 160.0);
+        let font = FontRef::from_index(self.bytes.get(slot)?, 0)?;
+        let gid = font.charmap().map(ch);
+        if gid == 0 {
+            return None;
+        }
+        let key = (gid, px as u16);
+        if let Some(g) = self.color_glyphs.get(&key) {
+            return Some(*g);
+        }
+
+        let mut scaler = self.ctx.builder(font).size(px).build();
+        let render = Render::new(&[
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Bitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ]);
+        let image = render.render(&mut scaler, gid)?;
+        let w = image.placement.width;
+        let h = image.placement.height;
+        if w == 0 || h == 0 || image.data.is_empty() {
+            self.color_glyphs.insert(key, Glyph::EMPTY);
+            return Some(Glyph::EMPTY);
+        }
+
+        let rgba: Vec<u8> = match image.content {
+            Content::Color => image.data,
+            _ if image.data.len() == (w * h * 3) as usize => image
+                .data
+                .chunks_exact(3)
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+            _ => image
+                .data
+                .iter()
+                .take((w * h) as usize)
+                .flat_map(|&a| [255u8, 255, 255, a])
+                .collect(),
+        };
+
+        let packed = self.color_atlas.pack(w, h, &rgba)?;
+        let g = Glyph {
+            uv: packed.uv,
+            w: w as f32,
+            h: h as f32,
+            left: image.placement.left as f32,
+            top: image.placement.top as f32,
+            color: true,
+        };
+        self.color_glyphs.insert(key, g);
+        Some(g)
+    }
+
+    pub fn take_color_uploads(&mut self) -> Vec<ColorUpload> {
+        std::mem::take(&mut self.color_atlas.pending)
     }
 
     /// Glyph from the system UI font, falling back to its CJK companion.
@@ -420,6 +575,30 @@ fn ui_font_path() -> Option<String> {
     None
 }
 
+fn emoji_font() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        return Some("/System/Library/Fonts/Apple Color Emoji.ttc".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return Some("C:/Windows/Fonts/seguiemj.ttf".into());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for p in [
+            "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+            "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        ] {
+            if Path::new(p).exists() {
+                return Some(p.into());
+            }
+        }
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 fn ui_cjk_font() -> Option<(String, usize)> {
     #[cfg(target_os = "macos")]
     {
@@ -540,19 +719,22 @@ fn load_fonts() -> (Vec<FontData>, Vec<usize>) {
             .clone()
             .map(|p| load_path(&p, ui_fallback))
             .unwrap_or_else(|| load_path(ui_fallback, ui_fallback));
-        return (
-            vec![
-                load(&regular),
-                load(&bold),
-                load(&italic),
-                load(&bold_italic),
-                // Lucide icon font (see assets/fonts/LUCIDE-LICENSE).
-                FontData::Static(include_bytes!("../assets/fonts/lucide.ttf")),
-                ui,
-                ui_cjk,
-            ],
-            vec![0, 0, 0, 0, 0, 0, ui_cjk_face],
-        );
+        let mut bytes = vec![
+            load(&regular),
+            load(&bold),
+            load(&italic),
+            load(&bold_italic),
+            // Lucide icon font (see assets/fonts/LUCIDE-LICENSE).
+            FontData::Static(include_bytes!("../assets/fonts/lucide.ttf")),
+            ui,
+            ui_cjk,
+        ];
+        let mut faces = vec![0, 0, 0, 0, 0, 0, ui_cjk_face];
+        if let Some(path) = emoji_font().filter(|p| Path::new(p).exists()) {
+            bytes.push(load_path(&path, &regular));
+            faces.push(0);
+        }
+        return (bytes, faces);
     }
     panic!("no usable monospace font found");
 }

@@ -1588,6 +1588,7 @@ impl Lumen {
         let s = layout.s;
         let mut rects: Vec<RectInstance> = Vec::with_capacity(256);
         let mut texts: Vec<TextInstance> = Vec::with_capacity(512);
+        let mut color_texts: Vec<TextInstance> = Vec::new();
         let mut over_rects: Vec<RectInstance> = Vec::new();
         let mut over_texts: Vec<TextInstance> = Vec::new();
         let mut line_rects: Vec<[f32; 4]> = Vec::new();
@@ -2238,18 +2239,27 @@ impl Lumen {
                     if !cell.text.is_empty() && !cell.invisible() {
                         if let Some(ch) = cell.text.chars().next() {
                             if ch != ' ' {
-                                if let Some(g) = self.font.glyph(style, ch, self.font.px) {
-                                    if g.w > 0.0 {
-                                        texts.push(TextInstance {
-                                            rect: [
-                                                (x + g.left).round(),
-                                                (baseline - g.top).round(),
-                                                g.w,
-                                                g.h,
-                                            ],
-                                            uv: g.uv,
-                                            color: fg,
-                                        });
+                                let g = self
+                                    .font
+                                    .glyph(style, ch, self.font.px)
+                                    .filter(|g| g.w > 0.0)
+                                    .or_else(|| self.font.emoji_glyph(ch, self.font.px))
+                                    .filter(|g| g.w > 0.0);
+                                if let Some(g) = g {
+                                    let inst = TextInstance {
+                                        rect: [
+                                            (x + g.left).round(),
+                                            (baseline - g.top).round(),
+                                            g.w,
+                                            g.h,
+                                        ],
+                                        uv: g.uv,
+                                        color: fg,
+                                    };
+                                    if g.color {
+                                        color_texts.push(inst);
+                                    } else {
+                                        texts.push(inst);
                                     }
                                 }
                             }
@@ -2408,18 +2418,27 @@ impl Lumen {
                 let mut x = start_x;
                 for ch in self.preedit.chars() {
                     if ch != ' ' {
-                        if let Some(g) = self.font.glyph(0, ch, self.font.px) {
-                            if g.w > 0.0 {
-                                texts.push(TextInstance {
-                                    rect: [
-                                        (x + g.left).round(),
-                                        (baseline - g.top).round(),
-                                        g.w,
-                                        g.h,
-                                    ],
-                                    uv: g.uv,
-                                    color: self.theme.fg,
-                                });
+                        let g = self
+                            .font
+                            .glyph(0, ch, self.font.px)
+                            .filter(|g| g.w > 0.0)
+                            .or_else(|| self.font.emoji_glyph(ch, self.font.px))
+                            .filter(|g| g.w > 0.0);
+                        if let Some(g) = g {
+                            let inst = TextInstance {
+                                rect: [
+                                    (x + g.left).round(),
+                                    (baseline - g.top).round(),
+                                    g.w,
+                                    g.h,
+                                ],
+                                uv: g.uv,
+                                color: self.theme.fg,
+                            };
+                            if g.color {
+                                color_texts.push(inst);
+                            } else {
+                                texts.push(inst);
                             }
                         }
                     }
@@ -2487,12 +2506,15 @@ impl Lumen {
         }
 
         let uploads = self.font.take_uploads();
+        let color_uploads = self.font.take_color_uploads();
         if let Some(r) = self.renderer.as_mut() {
             r.upload_glyphs(uploads);
+            r.upload_color_glyphs(color_uploads);
             r.render(
                 self.theme.window_bg,
                 &rects,
                 &texts,
+                &color_texts,
                 &over_rects,
                 &over_texts,
                 self.post,
