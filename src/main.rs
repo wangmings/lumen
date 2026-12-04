@@ -24,7 +24,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use font::FontSet;
 use render::{PostParams, RectInstance, Renderer, TextInstance};
 use session::Session;
-use terminal::{CellColor, CursorStyle, Snapshot};
+use terminal::{CellColor, CursorStyle, MouseModes, Snapshot};
 use theme::Theme;
 
 const TITLE_H: f32 = 0.0;
@@ -232,9 +232,7 @@ impl Pane {
     }
 
     fn title(&self) -> String {
-        self.active_tab()
-            .map(|t| format!("{}: {}", self.active + 1, t.title()))
-            .unwrap_or_default()
+        self.active_tab().map(tab_display_title).unwrap_or_default()
     }
 
     fn add_tab(&mut self, tab: PaneTab) {
@@ -528,6 +526,8 @@ struct Lumen {
     blink_at: Instant,
     post: PostParams,
     hud: Option<(String, Instant)>,
+    /// Last title pushed to the OS window, to avoid redundant updates.
+    window_title: String,
     workspace_cards: Vec<WorkspaceCard>,
     workspaces: Vec<WorkspaceState>,
     workspace_selected: usize,
@@ -547,6 +547,15 @@ struct Lumen {
     pane_icon_hover: Option<(u64, Icon)>,
     selection: Option<Selection>,
     press_cell: Option<(u16, u16)>,
+    /// Button currently reported to a mouse-tracking application.
+    terminal_mouse_button: Option<u8>,
+    /// Last cell sent to a mouse-tracking application (for releases that
+    /// land outside the grid).
+    terminal_mouse_cell: Option<(u16, u16)>,
+    /// Last pointer position forwarded as a move/drag. macOS can deliver a
+    /// redundant CursorMoved when a button goes down; forwarding it makes
+    /// OpenTUI-based TUIs (OpenCode) treat the click as a drag and cancel it.
+    terminal_mouse_pos: Option<(f64, f64)>,
     sel_session: u64,
     scrollbar: Option<ScrollbarGeom>,
     scrollbar_hover: bool,
@@ -602,6 +611,7 @@ impl Lumen {
             blink_at: Instant::now() + Duration::from_millis(530),
             post: PostParams::default(),
             hud: None,
+            window_title: String::new(),
             // A fresh launch starts with one workspace card.
             workspace_cards: vec![WorkspaceCard {
                 kind: AgentKind::Terminal,
@@ -650,6 +660,9 @@ impl Lumen {
             pane_icon_hover: None,
             selection: None,
             press_cell: None,
+            terminal_mouse_button: None,
+            terminal_mouse_cell: None,
+            terminal_mouse_pos: None,
             sel_session: 0,
             scrollbar: None,
             scrollbar_hover: false,
@@ -813,12 +826,17 @@ impl Lumen {
         let Some(pane) = self.root.pane(pid) else {
             return Vec::new();
         };
-        pane.tabs
-            .iter()
+        let titles: Vec<String> = pane.tabs.iter().map(tab_display_title).collect();
+        // Tab labels are capped at 20 monospace cells; longer titles are
+        // ellipsised at the end.
+        let max_label_w = self.font.text_width(&"M".repeat(20), tab_px);
+        titles
+            .into_iter()
             .enumerate()
-            .map(|(i, tab)| {
-                let title = format!("{}: {}", i + 1, tab.title());
-                let w = (self.font.text_width(&title, tab_px) + 40.0 * s).max(96.0 * s);
+            .map(|(i, raw)| {
+                let title = self.fit_label(&raw, tab_px, max_label_w);
+                // 30pt left inset + room for the close glyph on the right.
+                let w = (self.font.text_width(&title, tab_px) + 54.0 * s).max(96.0 * s);
                 (i, title, w)
             })
             .collect()
@@ -1171,9 +1189,18 @@ impl Lumen {
         self.select_tab(next);
     }
 
-    fn sync_title(&self) {
-        if let (Some(w), Some(pane)) = (&self.window, self.focused_pane()) {
-            w.set_title(&pane.title());
+    fn sync_title(&mut self) {
+        let title = self
+            .focused_pane()
+            .map(|pane| pane.title())
+            .unwrap_or_default();
+        if title == self.window_title {
+            return;
+        }
+        self.window_title = title;
+        if let Some(w) = &self.window {
+            let title = self.window_title.clone();
+            w.set_title(&title);
         }
     }
 
@@ -2094,12 +2121,20 @@ impl Lumen {
                     + (tab_row_h + self.font.ui_ascent_at(tab_px)
                         - self.font.ui_descent_at(tab_px))
                         * 0.5;
+                let close_cx = *cx + *cw - TAB_CLOSE_RIGHT * s;
+                let close_w = self
+                    .font
+                    .icon(Icon::X.ch(), (13.0 * s).round())
+                    .map(|g| g.w)
+                    .unwrap_or(0.0);
+                let text_limit = (close_cx - close_w * 0.5 - 6.0 * s - tx).max(0.0);
+                let title = self.fit_label(title, tab_px, text_limit);
                 let start = texts.len();
                 push_text(
                     &mut self.font,
                     &mut texts,
                     0,
-                    title,
+                    &title,
                     tx.round(),
                     base.round(),
                     tab_px,
@@ -2107,7 +2142,6 @@ impl Lumen {
                 );
                 clip_texts_since(&mut texts, start, clip0, clip1);
 
-                let close_cx = *cx + *cw - TAB_CLOSE_RIGHT * s;
                 let cy = geom.y + tab_row_h * 0.5;
                 let glyph_px = (13.0 * s).round();
                 // Only the active tab shows its close button; inactive tabs
@@ -2541,6 +2575,7 @@ impl Lumen {
                 self.post,
             );
         }
+        self.sync_title();
         self.hover_hit(layout);
     }
 
@@ -3334,6 +3369,80 @@ impl Lumen {
             return None;
         }
         Some((row as u16, col as u16))
+    }
+
+    fn terminal_mouse_modes(&self) -> MouseModes {
+        self.focused_tab()
+            .map(|t| t.session.terminal.mouse_modes())
+            .unwrap_or_default()
+    }
+
+    /// Send a button press/release or motion to the focused application when
+    /// it enabled mouse reporting. Returns true when the event was consumed.
+    fn forward_terminal_mouse(&mut self, button: u8, press: bool, motion: bool) -> bool {
+        let modes = self.terminal_mouse_modes();
+        if !modes.tracking {
+            return false;
+        }
+        let layout = self.layout();
+        let mx = self.mouse.x as f32;
+        let my = self.mouse.y as f32;
+        let inside = self.cell_at(&layout, mx, my);
+        let cell = match inside {
+            Some(c) => c,
+            None if !press && !motion => match self.terminal_mouse_cell {
+                Some(c) => c,
+                None => return false,
+            },
+            None => return false,
+        };
+        self.terminal_mouse_cell = Some(cell);
+        let (row, col) = cell;
+        let mut code = button;
+        if motion {
+            code |= 32;
+        }
+        if self.mods.shift_key() {
+            code |= 4;
+        }
+        if self.mods.alt_key() {
+            code |= 8;
+        }
+        if self.mods.control_key() {
+            code |= 16;
+        }
+        let seq = mouse_sequence(modes, code, press, col, row);
+        if let Some(tab) = self.focused_tab_mut() {
+            tab.session.write(&seq);
+        }
+        true
+    }
+
+    fn forward_terminal_wheel(&mut self, up: bool) -> bool {
+        let modes = self.terminal_mouse_modes();
+        if !modes.tracking {
+            return false;
+        }
+        let layout = self.layout();
+        let Some((row, col)) = self.cell_at(&layout, self.mouse.x as f32, self.mouse.y as f32)
+        else {
+            return false;
+        };
+        let mut code = if up { 64u8 } else { 65u8 };
+        if self.mods.shift_key() {
+            code |= 4;
+        }
+        if self.mods.alt_key() {
+            code |= 8;
+        }
+        if self.mods.control_key() {
+            code |= 16;
+        }
+        let seq = mouse_sequence(modes, code, true, col, row);
+        if let Some(tab) = self.focused_tab_mut() {
+            tab.session.write(&seq);
+        }
+        true
     }
 
     /// Move the shell's line-editor cursor to the clicked cell. This mirrors
@@ -4148,6 +4257,14 @@ impl Lumen {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        // Mouse-tracking applications (TUIs) receive wheel events themselves.
+        let up = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y > 0.0,
+            MouseScrollDelta::PixelDelta(p) => p.y > 0.0,
+        };
+        if self.forward_terminal_wheel(up) {
+            return;
+        }
         // Hovering the tab strip scrolls it horizontally instead of the
         // terminal.
         let layout = self.layout();
@@ -4658,6 +4775,21 @@ impl ApplicationHandler<Msg> for Lumen {
                     self.apply_pane_drag(&layout, position.x as f32, position.y as f32);
                     return;
                 }
+                let mouse_modes = self.terminal_mouse_modes();
+                let moved = self.terminal_mouse_pos.is_none_or(|(x, y)| {
+                    (x - position.x).abs() > 0.5 || (y - position.y).abs() > 0.5
+                });
+                self.terminal_mouse_pos = Some((position.x, position.y));
+                if moved
+                    && mouse_modes.tracking
+                    && (mouse_modes.any_motion
+                        || (mouse_modes.button_motion && self.terminal_mouse_button.is_some()))
+                {
+                    let btn = self.terminal_mouse_button.unwrap_or(3);
+                    if self.forward_terminal_mouse(btn, true, true) {
+                        return;
+                    }
+                }
                 self.update_divider_hover(&layout, position.x as f32, position.y as f32);
                 let sb_hover =
                     self.scrollbar_contains(&layout, position.x as f32, position.y as f32);
@@ -4699,13 +4831,30 @@ impl ApplicationHandler<Msg> for Lumen {
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.forward_terminal_mouse(0, true, false) {
+                    self.terminal_mouse_button = Some(0);
+                    return;
+                }
                 self.on_click(event_loop);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Middle,
+                ..
+            } => {
+                if self.forward_terminal_mouse(1, true, false) {
+                    self.terminal_mouse_button = Some(1);
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Right,
                 ..
             } => {
+                if self.forward_terminal_mouse(2, true, false) {
+                    self.terminal_mouse_button = Some(2);
+                    return;
+                }
                 self.on_right_click();
             }
             WindowEvent::MouseInput {
@@ -4713,6 +4862,11 @@ impl ApplicationHandler<Msg> for Lumen {
                 button: MouseButton::Left,
                 ..
             } => {
+                if let Some(btn) = self.terminal_mouse_button.take() {
+                    self.press_cell = None;
+                    self.forward_terminal_mouse(btn, false, false);
+                    return;
+                }
                 if self.pane_drag.take().is_some() {
                     if let Some(w) = &self.window {
                         w.set_cursor(CursorIcon::Default);
@@ -5053,6 +5207,38 @@ fn shorten_path(path: &Path) -> String {
     }
 }
 
+/// Encode a mouse report in the format the application asked for.
+fn mouse_sequence(modes: MouseModes, code: u8, press: bool, col: u16, row: u16) -> Vec<u8> {
+    let x = col as u32 + 1;
+    let y = row as u32 + 1;
+    if modes.sgr {
+        let end = if press { 'M' } else { 'm' };
+        return format!("\x1b[<{};{};{}{}", code, x, y, end).into_bytes();
+    }
+    if modes.urxvt {
+        let code = if press { code } else { 3 };
+        return format!("\x1b[{};{};{}M", code, x, y).into_bytes();
+    }
+    // X10 (optionally with UTF-8 coordinates for mode 1005).
+    let code = if press { code } else { 3 };
+    let mut out = vec![0x1b, b'[', b'M'];
+    let values = [
+        (32 + code as u32) as u8,
+        (32 + x.min(201)) as u8,
+        (32 + y.min(201)) as u8,
+    ];
+    for v in values {
+        if modes.utf8 {
+            let mut buf = [0u8; 4];
+            let s = char::from(v).encode_utf8(&mut buf);
+            out.extend_from_slice(s.as_bytes());
+        } else {
+            out.push(v);
+        }
+    }
+    out
+}
+
 /// Parse the value reported for the terminal pwd: `file://host/path` or a
 /// plain path, with optional percent-encoding.
 fn parse_pwd_uri(raw: &str) -> Option<PathBuf> {
@@ -5091,6 +5277,35 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Title shown for a terminal tab: the last component of its current working
+/// directory (`home` for `~`), falling back to the shell-reported title.
+fn tab_display_title(tab: &PaneTab) -> String {
+    // An application-set title (OSC 0/2, e.g. OpenCode) wins; otherwise the
+    // tab follows the shell's working directory.
+    if let Some(title) = tab.session.terminal.explicit_title() {
+        if !title.is_empty() {
+            return title;
+        }
+    }
+    tab.session
+        .terminal
+        .pwd()
+        .and_then(|raw| parse_pwd_uri(&raw))
+        .map(|p| path_leaf_title(&p))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| tab.title())
+}
+
+/// Last path component, with the home directory shown as `home`.
+fn path_leaf_title(path: &Path) -> String {
+    if path == home_dir() {
+        return "home".into();
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 /// Card title for a working directory: inside a git project the project root
 /// name is kept (so subdirectories still read `lumen`); outside a project the
 /// last path component is used, and the home directory reads `home`.
@@ -5098,15 +5313,10 @@ fn workspace_title(path: &Path) -> String {
     if path == home_dir() {
         return "home".into();
     }
-    let name_from = |p: &Path| {
-        p.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.display().to_string())
-    };
     if let Some(root) = git_root(path) {
-        return name_from(&root);
+        return path_leaf_title(&root);
     }
-    name_from(path)
+    path_leaf_title(path)
 }
 
 /// Repository root (the directory containing `.git`) for `dir`, if any.

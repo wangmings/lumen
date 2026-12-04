@@ -75,6 +75,18 @@ pub struct ScrollInfo {
     pub active: bool,
 }
 
+/// Mouse reporting modes requested by the application (DECSET 1000/1002/1003
+/// plus the 1005/1006/1015 encodings).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MouseModes {
+    pub tracking: bool,
+    pub button_motion: bool,
+    pub any_motion: bool,
+    pub sgr: bool,
+    pub utf8: bool,
+    pub urxvt: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub cols: u16,
@@ -292,7 +304,8 @@ impl Terminal {
         self.dirty = true;
     }
 
-    pub fn title(&self) -> String {
+    /// Title explicitly set by the application via OSC 0/2, if any.
+    pub fn explicit_title(&self) -> Option<String> {
         unsafe {
             let mut s = ffi::GhosttyString {
                 ptr: std::ptr::null(),
@@ -308,11 +321,16 @@ impl Terminal {
             {
                 let bytes = std::slice::from_raw_parts(s.ptr, s.len);
                 if let Ok(t) = std::str::from_utf8(bytes) {
-                    return t.to_string();
+                    return Some(t.to_string());
                 }
             }
-            self.fallback_title.clone()
+            None
         }
+    }
+
+    pub fn title(&self) -> String {
+        self.explicit_title()
+            .unwrap_or_else(|| self.fallback_title.clone())
     }
 
     /// Raw current working directory reported by the shell (OSC 7 / OSC 9 /
@@ -332,6 +350,20 @@ impl Terminal {
                 return Some(String::from_utf8_lossy(bytes).into_owned());
             }
             None
+        }
+    }
+
+    pub fn mouse_modes(&self) -> MouseModes {
+        let normal = self.mode(1000);
+        let button = self.mode(1002);
+        let any = self.mode(1003);
+        MouseModes {
+            tracking: normal || button || any,
+            button_motion: button,
+            any_motion: any,
+            sgr: self.mode(1006),
+            utf8: self.mode(1005),
+            urxvt: self.mode(1015),
         }
     }
 
