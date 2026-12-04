@@ -32,8 +32,6 @@ pub struct Theme {
     pub sidebar_bg: Rgba,
     pub sidebar_text: Rgba,
     pub sidebar_item_hover: Rgba,
-    pub sidebar_item_active: Rgba,
-    pub sidebar_item_active_text: Rgba,
     pub panel_input_bg: Rgba,
     pub folder_icon: Rgba,
     pub palette: [Rgba; 16],
@@ -58,8 +56,6 @@ impl Default for Theme {
             sidebar_bg: srgb(0x1b1c1f, 1.0),
             sidebar_text: srgb(0xd3d6dc, 1.0),
             sidebar_item_hover: srgb(0x353740, 1.0),
-            sidebar_item_active: srgb(0x5b67f2, 1.0),
-            sidebar_item_active_text: srgb(0xffffff, 1.0),
             panel_input_bg: srgb(0x26272b, 1.0),
             folder_icon: srgb(0x3aa0f5, 1.0),
             palette: [
@@ -90,7 +86,7 @@ impl Theme {
         Self {
             window_bg: srgb(0xfaf9f6, 1.0),
             pane_inactive_bg: srgb(0xf2f1ec, 1.0),
-            tabbar_line: srgb(0x000000, 0.15),
+            tabbar_line: srgb(0x000000, 0.18),
             tab_hover: srgb(0xf3f2ee, 1.0),
             tab_text: srgb(0x2b2b31, 1.0),
             fg: srgb(0x2c2c31, 1.0),
@@ -104,8 +100,6 @@ impl Theme {
             sidebar_bg: srgb(0xf1f0ec, 1.0),
             sidebar_text: srgb(0x4a4a52, 1.0),
             sidebar_item_hover: srgb(0xe6e4df, 1.0),
-            sidebar_item_active: srgb(0x5b67f2, 1.0),
-            sidebar_item_active_text: srgb(0xffffff, 1.0),
             panel_input_bg: srgb(0xe8e6e1, 1.0),
             folder_icon: srgb(0x2f7fdd, 1.0),
             palette: [

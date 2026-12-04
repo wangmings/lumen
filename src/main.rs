@@ -60,6 +60,7 @@ enum Icon {
     PanelLeft,
     FolderClosed,
     Terminal,
+    TerminalPlain,
     Bell,
     ArrowLeft,
     ArrowRight,
@@ -74,6 +75,9 @@ enum Icon {
     X,
     ArrowUp,
     File,
+    Sun,
+    Hexagon,
+    GitBranch,
 }
 
 impl Icon {
@@ -82,6 +86,7 @@ impl Icon {
             Icon::PanelLeft => '\u{e12a}',
             Icon::FolderClosed => '\u{e330}',
             Icon::Terminal => '\u{e20a}',
+            Icon::TerminalPlain => '\u{e181}',
             Icon::Bell => '\u{e059}',
             Icon::ArrowLeft => '\u{e048}',
             Icon::ArrowRight => '\u{e049}',
@@ -96,6 +101,9 @@ impl Icon {
             Icon::X => '\u{e1b2}',
             Icon::ArrowUp => '\u{e04a}',
             Icon::File => '\u{e0c0}',
+            Icon::Sun => '\u{e178}',
+            Icon::Hexagon => '\u{e0f3}',
+            Icon::GitBranch => '\u{e0e2}',
         }
     }
 }
@@ -108,6 +116,22 @@ enum SplitDir {
     Columns,
     /// Stacked panes.
     Rows,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentKind {
+    #[allow(dead_code)]
+    Claude,
+    Codex,
+    Terminal,
+}
+
+#[derive(Clone)]
+struct SessionCard {
+    kind: AgentKind,
+    title: String,
+    project: String,
+    branch: String,
 }
 
 #[derive(Clone)]
@@ -491,6 +515,9 @@ struct Lumen {
     blink_at: Instant,
     post: PostParams,
     hud: Option<(String, Instant)>,
+    session_cards: Vec<SessionCard>,
+    session_selected: usize,
+    session_close_hover: Option<usize>,
     files_panel: FilesPanel,
     find_panel: FindPanel,
     vault_panel: VaultPanel,
@@ -555,6 +582,14 @@ impl Lumen {
             blink_at: Instant::now() + Duration::from_millis(530),
             post: PostParams::default(),
             hud: None,
+            session_cards: vec![SessionCard {
+                kind: AgentKind::Codex,
+                title: "Codex".into(),
+                project: "~/repos/do-things".into(),
+                branch: "feature/onboarding".into(),
+            }],
+            session_selected: 0,
+            session_close_hover: None,
             files_panel: {
                 let dir = home_dir();
                 let (entries, error) = read_dir_entries(&dir);
@@ -1682,75 +1717,152 @@ impl Lumen {
             );
         }
 
-        // ---- left sidebar: session list --------------------------------
+        // ---- left sidebar: agent session cards ------------------------
         if layout.left_w > 0.0 {
-            let item_h = 52.0 * s;
-            let item_gap = 6.0 * s;
-            let item_margin = 8.0 * s;
-            let item_px = (13.0 * s).round();
-            let sub_px = (11.0 * s).round();
-            let mut item_y = layout.breadcrumb_h + 8.0 * s;
-            let pane_labels: Vec<String> = self
-                .focused_pane()
-                .map(|p| {
-                    p.tabs
-                        .iter()
-                        .enumerate()
-                        .map(|(i, t)| format!("{}: {}", i + 1, t.title()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let pane_active = self.focused_pane().map(|p| p.active).unwrap_or(0);
-            for (i, title) in pane_labels.iter().enumerate() {
-                let item_w = (layout.left_w - item_margin * 2.0).max(1.0);
-                let active = i == pane_active;
+            let margin = 8.0 * s;
+            let card_w = (layout.left_w - margin * 2.0).max(1.0);
+            let card_h = 84.0 * s;
+            let gap = 8.0 * s;
+            let title_px = (15.0 * s).round();
+            let project_px = (13.0 * s).round();
+            let small_px = (11.5 * s).round();
+            let avatar = 34.0 * s;
+            let mut y = layout.breadcrumb_h + 8.0 * s;
+            let text_dim: [f32; 4] = [
+                self.theme.sidebar_text[0] * 0.68,
+                self.theme.sidebar_text[1] * 0.68,
+                self.theme.sidebar_text[2] * 0.68,
+                self.theme.sidebar_text[3],
+            ];
+            let text = self.theme.sidebar_text;
+
+            let card_count = self.session_cards.len();
+            for i in 0..card_count {
+                let (kind, title_text, project_text, branch_text) = {
+                    let card = &self.session_cards[i];
+                    (
+                        card.kind,
+                        card.title.clone(),
+                        card.project.clone(),
+                        card.branch.clone(),
+                    )
+                };
+                if y + card_h > layout.h {
+                    break;
+                }
+                let selected = i == self.session_selected;
                 let hovered = i == self.sidebar_hover;
-                if active || hovered {
-                    let bg = if active {
-                        self.theme.sidebar_item_active
-                    } else {
+                if selected || hovered {
+                    let bg = if selected {
                         self.theme.sidebar_item_hover
+                    } else {
+                        self.theme.tab_hover
                     };
-                    rects.push(round([item_margin, item_y, item_w, item_h], bg, 8.0 * s));
+                    rects.push(round([margin, y, card_w, card_h], bg, 8.0 * s));
                 }
-                let color = if active {
-                    self.theme.sidebar_item_active_text
-                } else {
-                    self.theme.sidebar_text
+                if selected {
+                    rects.push(RectInstance {
+                        rect: [margin, y, card_w, card_h],
+                        color: [0.0; 4],
+                        params: [8.0 * s, 1.0 * s, 0.0, 0.0],
+                        border_color: self.theme.tabbar_line,
+                    });
+                }
+
+                // Agent avatar.
+                let ax = margin + 12.0 * s;
+                let ay = y + 12.0 * s;
+                let (avatar_bg, icon, icon_color) = match kind {
+                    AgentKind::Claude => {
+                        ([0.85, 0.47, 0.34, 1.0], Icon::Sun, [1.0, 0.97, 0.94, 1.0])
+                    }
+                    AgentKind::Codex => ([0.07, 0.07, 0.08, 1.0], Icon::Hexagon, [1.0; 4]),
+                    AgentKind::Terminal => ([0.07, 0.07, 0.08, 1.0], Icon::TerminalPlain, [1.0; 4]),
                 };
-                let mut label = title.clone();
-                while label.chars().count() > 1
-                    && self.font.text_width(&label, item_px) > item_w - 22.0 * s
-                {
-                    label.pop();
-                }
-                let title_base = item_y + 18.0 * s;
+                rects.push(round([ax, ay, avatar, avatar], avatar_bg, avatar * 0.5));
+                self.push_icon(
+                    &mut texts,
+                    icon,
+                    [ax, ay, avatar, avatar],
+                    (18.0 * s).round(),
+                    icon_color,
+                );
+
+                let tx = ax + avatar + 10.0 * s;
+                let text_x = tx;
+                let title_base = y + 16.0 * s + self.font.ui_ascent_at(title_px);
+                let title =
+                    self.fit_label(&title_text, title_px, margin + card_w - 12.0 * s - text_x);
                 push_text(
                     &mut self.font,
                     &mut texts,
                     0,
-                    &label,
-                    (item_margin + 12.0 * s).round(),
+                    &title,
+                    text_x.round(),
                     title_base.round(),
-                    item_px,
-                    color,
+                    title_px,
+                    text,
                 );
-                let sub_color = if active {
-                    color
-                } else {
-                    [color[0] * 0.65, color[1] * 0.65, color[2] * 0.65, color[3]]
-                };
+                let project_base = y + 40.0 * s + self.font.ui_ascent_at(project_px);
+                let project_x = tx;
+                let project = self.fit_label(
+                    &project_text,
+                    project_px,
+                    margin + card_w - 12.0 * s - project_x,
+                );
                 push_text(
                     &mut self.font,
                     &mut texts,
                     0,
-                    "~",
-                    (item_margin + 12.0 * s).round(),
-                    (item_y + 36.0 * s).round(),
-                    sub_px,
-                    sub_color,
+                    &project,
+                    project_x.round(),
+                    project_base.round(),
+                    project_px,
+                    text_dim,
                 );
-                item_y += item_h + item_gap;
+
+                let branch_base = y + 58.0 * s + self.font.ui_ascent_at(small_px);
+                self.push_icon(
+                    &mut texts,
+                    Icon::GitBranch,
+                    [tx, y + 57.0 * s, 9.0 * s, 18.0 * s],
+                    (9.0 * s).round(),
+                    text_dim,
+                );
+                let branch_x = tx + 11.0 * s;
+                let branch_w = (margin + card_w - 12.0 * s - branch_x).max(0.0);
+                let branch = self.fit_label(&branch_text, small_px, branch_w);
+                push_text(
+                    &mut self.font,
+                    &mut texts,
+                    0,
+                    &branch,
+                    branch_x.round(),
+                    branch_base.round(),
+                    small_px,
+                    text_dim,
+                );
+
+                // Close affordance: only on the active or hovered card.
+                if selected || hovered {
+                    let close = session_close_rect(margin, card_w, y, s);
+                    if self.session_close_hover == Some(i) {
+                        rects.push(round(close, self.theme.tab_hover, 5.0 * s));
+                    }
+                    self.push_icon(
+                        &mut texts,
+                        Icon::X,
+                        close,
+                        (14.0 * s).round(),
+                        if self.session_close_hover == Some(i) {
+                            [1.0, 1.0, 1.0, 1.0]
+                        } else {
+                            text_dim
+                        },
+                    );
+                }
+
+                y += card_h + gap;
             }
         }
 
@@ -2775,19 +2887,29 @@ impl Lumen {
             }
         }
 
-        let item_h = 52.0 * s;
-        let item_gap = 6.0 * s;
-        let item_margin = 8.0 * s;
-        let tab_count = self.focused_pane().map(|p| p.tabs.len()).unwrap_or(0);
+        let card_h = 84.0 * s;
+        let gap = 8.0 * s;
+        let margin = 8.0 * s;
+        let card_w = layout.left_w - margin * 2.0;
         let mut sidebar_hover = usize::MAX;
-        if layout.left_w > 0.0 && mx >= item_margin && mx <= layout.left_w - item_margin {
+        let mut session_close_hover = None;
+        if layout.left_w > 0.0 && mx >= margin && mx <= layout.left_w - margin {
             let top = layout.breadcrumb_h + 8.0 * s;
             if my >= top {
-                let slot = item_h + item_gap;
+                let slot = card_h + gap;
                 let idx = ((my - top) / slot).floor() as i64;
                 let y0 = top + idx as f32 * slot;
-                if idx >= 0 && my <= y0 + item_h && (idx as usize) < tab_count {
-                    sidebar_hover = idx as usize;
+                if idx >= 0 && my <= y0 + card_h && (idx as usize) < self.session_cards.len() {
+                    let idx = idx as usize;
+                    sidebar_hover = idx;
+                    let close = session_close_rect(margin, card_w, y0, s);
+                    if mx >= close[0]
+                        && mx <= close[0] + close[2]
+                        && my >= close[1]
+                        && my <= close[1] + close[3]
+                    {
+                        session_close_hover = Some(idx);
+                    }
                 }
             }
         }
@@ -2797,6 +2919,7 @@ impl Lumen {
             || chip_close_hover != self.chip_close_hover
             || pane_icon_hover != self.pane_icon_hover
             || sidebar_hover != self.sidebar_hover
+            || self.session_close_hover != session_close_hover
             || files_hover != self.files_panel.hover
             || find_hover != self.find_panel.hover
             || vault_hover != self.vault_panel.hover
@@ -2807,6 +2930,7 @@ impl Lumen {
             self.chip_close_hover = chip_close_hover;
             self.pane_icon_hover = pane_icon_hover;
             self.sidebar_hover = sidebar_hover;
+            self.session_close_hover = session_close_hover;
             self.files_panel.hover = files_hover;
             self.find_panel.hover = find_hover;
             self.vault_panel.hover = vault_hover;
@@ -3220,6 +3344,19 @@ impl Lumen {
         }
     }
 
+    fn add_session_card(&mut self) {
+        self.session_cards.push(SessionCard {
+            kind: AgentKind::Terminal,
+            title: "Terminal".into(),
+            project: "~".into(),
+            branch: "main".into(),
+        });
+        self.session_selected = self.session_cards.len() - 1;
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
     fn sync_files_to_cwd(&mut self) {
         let cwd = self
             .focused_tab()
@@ -3470,7 +3607,7 @@ impl Lumen {
                     match icon {
                         Icon::PanelLeft => self.sidebar_collapsed = !self.sidebar_collapsed,
                         Icon::PanelRight => self.right_collapsed = !self.right_collapsed,
-                        Icon::Plus => self.new_tab(el),
+                        Icon::Plus => self.add_session_card(),
                         _ => {}
                     }
                     if let Some(w) = &self.window {
@@ -3514,19 +3651,35 @@ impl Lumen {
         }
 
         if layout.left_w > 0.0 && mx < layout.left_w {
-            let item_h = 52.0 * layout.s;
-            let item_gap = 6.0 * layout.s;
-            let item_margin = 8.0 * layout.s;
-            if mx >= item_margin && mx <= layout.left_w - item_margin && my >= layout.breadcrumb_h {
+            let card_h = 84.0 * layout.s;
+            let gap = 8.0 * layout.s;
+            let margin = 8.0 * layout.s;
+            let card_w = layout.left_w - margin * 2.0;
+            if mx >= margin && mx <= layout.left_w - margin && my >= layout.breadcrumb_h {
                 let top = layout.breadcrumb_h + 8.0 * layout.s;
-                let slot = item_h + item_gap;
+                let slot = card_h + gap;
                 let idx = ((my - top) / slot).floor() as i64;
                 let y0 = top + idx as f32 * slot;
-                if idx >= 0 && my <= y0 + item_h {
+                if idx >= 0 && my <= y0 + card_h && (idx as usize) < self.session_cards.len() {
                     let idx = idx as usize;
-                    let n = self.focused_pane().map(|p| p.tabs.len()).unwrap_or(0);
-                    if idx < n {
-                        self.select_tab(idx);
+                    let close = session_close_rect(margin, card_w, y0, layout.s);
+                    if mx >= close[0]
+                        && mx <= close[0] + close[2]
+                        && my >= close[1]
+                        && my <= close[1] + close[3]
+                    {
+                        self.session_cards.remove(idx);
+                        if self.session_selected >= self.session_cards.len() {
+                            self.session_selected = self.session_cards.len().saturating_sub(1);
+                        } else if self.session_selected > idx {
+                            self.session_selected -= 1;
+                        }
+                        self.session_close_hover = None;
+                    } else {
+                        self.session_selected = idx;
+                    }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
                     }
                 }
             }
@@ -4351,6 +4504,10 @@ impl ApplicationHandler<Msg> for Lumen {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
+}
+
+fn session_close_rect(margin: f32, card_w: f32, y: f32, s: f32) -> [f32; 4] {
+    [margin + card_w - 26.0 * s, y + 10.0 * s, 22.0 * s, 18.0 * s]
 }
 
 fn right_list_top(tab: usize, s: f32, breadcrumb_h: f32) -> f32 {
