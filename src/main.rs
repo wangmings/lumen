@@ -130,6 +130,15 @@ enum AgentKind {
     Terminal,
 }
 
+/// Suspended terminal tree of a workspace that is not currently displayed.
+#[derive(Default)]
+struct WorkspaceState {
+    /// `None` while the workspace is active (its tree lives in `Lumen::root`).
+    root: Option<PaneNode>,
+    focused_pane: u64,
+    sel_session: u64,
+}
+
 #[derive(Clone)]
 struct WorkspaceCard {
     kind: AgentKind,
@@ -520,6 +529,7 @@ struct Lumen {
     post: PostParams,
     hud: Option<(String, Instant)>,
     workspace_cards: Vec<WorkspaceCard>,
+    workspaces: Vec<WorkspaceState>,
     workspace_selected: usize,
     workspace_close_hover: Option<usize>,
     workspace_scroll: f32,
@@ -599,6 +609,7 @@ impl Lumen {
                 project: "~".into(),
                 branch: "main".into(),
             }],
+            workspaces: vec![WorkspaceState::default()],
             workspace_selected: 0,
             workspace_close_hover: None,
             workspace_scroll: 0.0,
@@ -1775,14 +1786,12 @@ impl Lumen {
                         card.branch.clone(),
                     )
                 };
-                // The first card follows the first shell: its working
-                // directory and git branch are read live.
-                if i == 0 {
-                    if let Some(cwd) = self.workspace_shell_cwd() {
-                        title_text = workspace_title(&cwd);
-                        project_text = display_workspace_path(&cwd);
-                        branch_text = git_branch(&cwd).unwrap_or_default();
-                    }
+                // Each card shows its own workspace's active shell: cwd and
+                // git branch are read live (including suspended workspaces).
+                if let Some(cwd) = self.workspace_cwd_at(i) {
+                    title_text = workspace_title(&cwd);
+                    project_text = display_workspace_path(&cwd);
+                    branch_text = git_branch(&cwd).unwrap_or_default();
                 }
                 if y >= layout.h {
                     break;
@@ -3524,14 +3533,54 @@ impl Lumen {
         }
     }
 
-    fn add_workspace_card(&mut self) {
+    /// Park the active workspace's terminal tree so another one can be shown.
+    fn park_active_workspace(&mut self) {
+        if let Some(ws) = self.workspaces.get_mut(self.workspace_selected) {
+            if ws.root.is_none() {
+                ws.root = Some(std::mem::replace(&mut self.root, PaneNode::Empty));
+                ws.focused_pane = self.focused_pane;
+                ws.sel_session = self.sel_session;
+            }
+        }
+    }
+
+    /// Take a suspended workspace's tree back into the live slots.
+    fn restore_workspace(&mut self, idx: usize) -> bool {
+        let restored = self.workspaces.get_mut(idx).and_then(|ws| {
+            ws.root
+                .take()
+                .map(|root| (root, ws.focused_pane, ws.sel_session))
+        });
+        match restored {
+            Some((PaneNode::Empty, _, _)) => false,
+            Some((root, focused, sel)) => {
+                self.root = root;
+                self.focused_pane = focused;
+                self.sel_session = sel;
+                if self.root.pane(self.focused_pane).is_none() {
+                    self.focused_pane = self.root.first_pane().id;
+                    self.sel_session = self.focused_session();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn add_workspace_card(&mut self, el: &ActiveEventLoop) {
+        self.park_active_workspace();
         self.workspace_cards.push(WorkspaceCard {
             kind: AgentKind::Terminal,
             title: "Terminal".into(),
             project: "~".into(),
             branch: "main".into(),
         });
+        self.workspaces.push(WorkspaceState::default());
         self.workspace_selected = self.workspace_cards.len() - 1;
+        // A new workspace starts with a fresh terminal, never inheriting the
+        // previous workspace's tabs.
+        self.root = PaneNode::Empty;
+        self.new_tab(el);
         let layout = self.layout();
         let (_, _, _, max) = self.workspace_list_metrics(&layout);
         self.workspace_scroll = max;
@@ -3541,14 +3590,112 @@ impl Lumen {
         }
     }
 
-    /// Working directory of the active shell (the focused pane's tab), as
-    /// reported by its terminal (OSC 7 from the zsh integration).
-    fn workspace_shell_cwd(&self) -> Option<PathBuf> {
-        let tab = self.focused_tab()?;
+    fn select_workspace(&mut self, idx: usize, el: &ActiveEventLoop) {
+        if idx == self.workspace_selected || idx >= self.workspaces.len() {
+            return;
+        }
+        self.park_active_workspace();
+        self.workspace_selected = idx;
+        if !self.restore_workspace(idx) {
+            self.root = PaneNode::Empty;
+            self.new_tab(el);
+        }
+        self.selection = None;
+        self.press_cell = None;
+        self.scrollbar = None;
+        self.scrollbar_hover = false;
+        self.scroll_drag = None;
+        self.ime_area = None;
+        self.sel_session = self.focused_session();
+        self.sync_title();
+        self.sync_grid(el);
+        if self.right_selected <= 1 {
+            self.sync_files_to_cwd();
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn close_workspace(&mut self, idx: usize, el: &ActiveEventLoop) {
+        if idx >= self.workspaces.len() {
+            return;
+        }
+        let was_active = idx == self.workspace_selected;
+        if was_active {
+            // Dropping the live tree terminates that workspace's shells.
+            self.root = PaneNode::Empty;
+        }
+        self.workspace_cards.remove(idx);
+        self.workspaces.remove(idx);
+        if self.workspace_cards.is_empty() {
+            self.workspace_cards.push(WorkspaceCard {
+                kind: AgentKind::Terminal,
+                title: "Terminal".into(),
+                project: "~".into(),
+                branch: "main".into(),
+            });
+            self.workspaces.push(WorkspaceState::default());
+            self.workspace_selected = 0;
+            self.root = PaneNode::Empty;
+            self.new_tab(el);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
+        if was_active {
+            let next = idx.min(self.workspaces.len() - 1);
+            self.workspace_selected = next;
+            if !self.restore_workspace(next) {
+                self.root = PaneNode::Empty;
+                self.new_tab(el);
+            }
+            self.selection = None;
+            self.press_cell = None;
+            self.sel_session = self.focused_session();
+            self.sync_title();
+            self.sync_grid(el);
+        } else if self.workspace_selected > idx {
+            self.workspace_selected -= 1;
+        }
+        self.workspace_close_hover = None;
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Working directory of a workspace's active shell. `idx` may refer to a
+    /// suspended workspace, whose tree is stored in `workspaces`.
+    fn workspace_cwd_at(&self, idx: usize) -> Option<PathBuf> {
+        let tab = if idx == self.workspace_selected {
+            self.focused_tab()?
+        } else {
+            let ws = self.workspaces.get(idx)?;
+            let root = ws.root.as_ref()?;
+            let pane = root
+                .pane(ws.focused_pane)
+                .unwrap_or_else(|| root.first_pane());
+            pane.active_tab()?
+        };
         tab.session
             .terminal
             .pwd()
             .and_then(|raw| parse_pwd_uri(&raw))
+    }
+
+    fn tab_mut_anywhere(&mut self, id: u64) -> Option<&mut PaneTab> {
+        if let Some(tab) = self.root.tab_mut(id) {
+            return Some(tab);
+        }
+        for ws in &mut self.workspaces {
+            if let Some(root) = ws.root.as_mut() {
+                if let Some(tab) = root.tab_mut(id) {
+                    return Some(tab);
+                }
+            }
+        }
+        None
     }
 
     fn sync_files_to_cwd(&mut self) {
@@ -3813,7 +3960,7 @@ impl Lumen {
                     match icon {
                         Icon::PanelLeft => self.sidebar_collapsed = !self.sidebar_collapsed,
                         Icon::PanelRight => self.right_collapsed = !self.right_collapsed,
-                        Icon::Plus => self.add_workspace_card(),
+                        Icon::Plus => self.add_workspace_card(el),
                         _ => {}
                     }
                     if let Some(w) = &self.window {
@@ -3876,15 +4023,9 @@ impl Lumen {
                         && my >= close[1]
                         && my <= close[1] + close[3]
                     {
-                        self.workspace_cards.remove(idx);
-                        if self.workspace_selected >= self.workspace_cards.len() {
-                            self.workspace_selected = self.workspace_cards.len().saturating_sub(1);
-                        } else if self.workspace_selected > idx {
-                            self.workspace_selected -= 1;
-                        }
-                        self.workspace_close_hover = None;
+                        self.close_workspace(idx, el);
                     } else {
-                        self.workspace_selected = idx;
+                        self.select_workspace(idx, el);
                     }
                     if let Some(w) = &self.window {
                         w.request_redraw();
@@ -3901,7 +4042,7 @@ impl Lumen {
                     );
                     if double {
                         self.workspace_last_click = None;
-                        self.add_workspace_card();
+                        self.add_workspace_card(el);
                     } else {
                         self.workspace_last_click = Some((now, mx, my));
                     }
@@ -4663,7 +4804,7 @@ impl ApplicationHandler<Msg> for Lumen {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Msg) {
         match event {
             Msg::Data(id, bytes) => {
-                if let Some(tab) = self.root.tab_mut(id) {
+                if let Some(tab) = self.tab_mut_anywhere(id) {
                     tab.session.process(&bytes);
                 }
                 // Shell line editors may redraw a wrapped command using
@@ -4717,6 +4858,30 @@ impl ApplicationHandler<Msg> for Lumen {
                         self.ensure_active_tab_visible(pid);
                         if let Some(w) = &self.window {
                             w.request_redraw();
+                        }
+                    }
+                } else {
+                    // The shell belongs to a suspended workspace.
+                    for ws in self.workspaces.iter_mut() {
+                        let Some(root) = ws.root.as_mut() else {
+                            continue;
+                        };
+                        if let Some((pid, empty)) = root.remove_tab(id) {
+                            if empty {
+                                let old = std::mem::replace(root, PaneNode::Empty);
+                                *root = remove_node(old, pid).unwrap_or(PaneNode::Empty);
+                            }
+                            if !matches!(root, PaneNode::Empty) {
+                                if root.pane(ws.focused_pane).is_none() {
+                                    ws.focused_pane = root.first_pane().id;
+                                }
+                                ws.sel_session = root
+                                    .pane(ws.focused_pane)
+                                    .and_then(|p| p.active_tab())
+                                    .map(|t| t.id)
+                                    .unwrap_or(0);
+                            }
+                            break;
                         }
                     }
                 }
