@@ -181,6 +181,7 @@ pub struct FontSet {
     metrics: HashMap<(u8, u16), StyleMetrics>,
     atlas: Atlas,
     color_atlas: ColorAtlas,
+    images: HashMap<String, Glyph>,
     emoji_slot: Option<usize>,
     symbols_slot: Option<usize>,
     fallback_slot: Option<usize>,
@@ -215,6 +216,7 @@ impl FontSet {
             metrics: HashMap::new(),
             atlas: Atlas::new(),
             color_atlas: ColorAtlas::new(),
+            images: HashMap::new(),
             px: 0.0,
             cell_w: 0.0,
             cell_h: 0.0,
@@ -361,6 +363,29 @@ impl FontSet {
             color: false,
         };
         self.glyphs.insert(key, g);
+        Some(g)
+    }
+
+    /// Decode a PNG and pack it into the RGBA atlas. Used for the agent
+    /// provider marks shown on tabs and workspace cards.
+    pub fn image_glyph(&mut self, name: &str, png: &[u8]) -> Option<Glyph> {
+        if let Some(g) = self.images.get(name) {
+            return if g.w > 0.0 { Some(*g) } else { None };
+        }
+        let (w, h, rgba) = decode_png(png)?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let packed = self.color_atlas.pack(w, h, &rgba)?;
+        let g = Glyph {
+            uv: packed.uv,
+            w: w as f32,
+            h: h as f32,
+            left: 0.0,
+            top: h as f32,
+            color: true,
+        };
+        self.images.insert(name.to_string(), g);
         Some(g)
     }
 
@@ -719,6 +744,33 @@ fn ui_cjk_font() -> Option<(String, usize)> {
         }
     }
     None
+}
+
+fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(bytes);
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::Grayscale => data.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        _ => return None,
+    };
+    Some((info.width, info.height, rgba))
 }
 
 fn load_fonts() -> LoadedFonts {

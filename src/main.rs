@@ -10,6 +10,7 @@ mod session;
 mod terminal;
 mod theme;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -128,6 +129,32 @@ enum AgentKind {
     #[allow(dead_code)]
     Codex,
     Terminal,
+}
+
+/// Provider marks shown for detected coding agents.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AgentIcon {
+    Claude,
+    Codex,
+    OpenCode,
+}
+
+impl AgentIcon {
+    fn key(self) -> &'static str {
+        match self {
+            AgentIcon::Claude => "claude",
+            AgentIcon::Codex => "codex",
+            AgentIcon::OpenCode => "opencode",
+        }
+    }
+
+    fn png(self) -> &'static [u8] {
+        match self {
+            AgentIcon::Claude => include_bytes!("../assets/agent-icons/claude.png"),
+            AgentIcon::Codex => include_bytes!("../assets/agent-icons/codex.png"),
+            AgentIcon::OpenCode => include_bytes!("../assets/agent-icons/opencode.png"),
+        }
+    }
 }
 
 /// Suspended terminal tree of a workspace that is not currently displayed.
@@ -528,6 +555,9 @@ struct Lumen {
     hud: Option<(String, Instant)>,
     /// Last title pushed to the OS window, to avoid redundant updates.
     window_title: String,
+    /// Detected agent per session id, refreshed from the process tree.
+    agents: HashMap<u64, AgentIcon>,
+    last_agent_scan: Instant,
     workspace_cards: Vec<WorkspaceCard>,
     workspaces: Vec<WorkspaceState>,
     workspace_selected: usize,
@@ -612,6 +642,8 @@ impl Lumen {
             post: PostParams::default(),
             hud: None,
             window_title: String::new(),
+            agents: HashMap::new(),
+            last_agent_scan: Instant::now() - Duration::from_secs(10),
             // A fresh launch starts with one workspace card.
             workspace_cards: vec![WorkspaceCard {
                 kind: AgentKind::Terminal,
@@ -1831,6 +1863,15 @@ impl Lumen {
                     project_text = display_workspace_path(&cwd);
                     branch_text = git_branch(&cwd).unwrap_or_default();
                 }
+                // While an agent is running its terminal title (OSC) becomes
+                // the card title, matching the tab strip.
+                if self.workspace_active_agent(i).is_some() {
+                    if let Some(title) = self.workspace_active_tab_title(i) {
+                        if !title.is_empty() {
+                            title_text = title;
+                        }
+                    }
+                }
                 if y >= layout.h {
                     break;
                 }
@@ -1871,21 +1912,47 @@ impl Lumen {
                     AgentKind::Terminal => ([0.07, 0.07, 0.08, 1.0], Icon::TerminalPlain, [1.0; 4]),
                 };
                 if avatar_visible {
-                    rects.push(round([ax, ay, avatar, avatar], avatar_bg, avatar * 0.5));
-                    self.push_icon(
-                        &mut texts,
-                        icon,
-                        [ax, ay, avatar, avatar],
-                        (18.0 * s).round(),
-                        icon_color,
-                    );
+                    if let Some(agent) = self.workspace_active_agent(i) {
+                        rects.push(round(
+                            [ax, ay, avatar, avatar],
+                            [0.07, 0.07, 0.08, 1.0],
+                            avatar * 0.5,
+                        ));
+                        if let Some(g) = self.font.image_glyph(agent.key(), agent.png()) {
+                            let side = avatar * 0.58;
+                            color_texts.push(TextInstance {
+                                rect: [
+                                    (ax + (avatar - side) * 0.5).round(),
+                                    (ay + (avatar - side) * 0.5).round(),
+                                    side,
+                                    side,
+                                ],
+                                uv: g.uv,
+                                color: [1.0; 4],
+                            });
+                        }
+                    } else {
+                        rects.push(round([ax, ay, avatar, avatar], avatar_bg, avatar * 0.5));
+                        self.push_icon(
+                            &mut texts,
+                            icon,
+                            [ax, ay, avatar, avatar],
+                            (18.0 * s).round(),
+                            icon_color,
+                        );
+                    }
                 }
 
                 let tx = ax + avatar + 10.0 * s;
                 let text_x = tx;
                 let title_base = y + 8.0 * s + self.font.ui_ascent_at(title_px);
-                let title =
-                    self.fit_label(&title_text, title_px, margin + card_w - 12.0 * s - text_x);
+                // Leave room for the close button when it is visible.
+                let title_right = if selected || hovered {
+                    margin + card_w - 32.0 * s
+                } else {
+                    margin + card_w - 12.0 * s
+                };
+                let title = self.fit_label(&title_text, title_px, title_right - text_x);
                 push_text(
                     &mut self.font,
                     &mut texts,
@@ -2009,7 +2076,7 @@ impl Lumen {
 
         // ---- right sidebar --------------------------------------------
         if layout.right_w > 0.0 {
-            self.draw_right_panel(&layout, s, &mut rects, &mut texts);
+            self.draw_right_panel(&layout, s, &mut rects, &mut texts, &mut color_texts);
         }
 
         // ---- pane tab rows --------------------------------------------
@@ -2099,20 +2166,44 @@ impl Lumen {
 
             for (i, title, cx, cw) in &chips {
                 let color = self.theme.tab_text;
-                if let Some(g) = self.font.icon(Icon::Terminal.ch(), (15.0 * s).round()) {
-                    if g.w > 0.0 {
-                        let mut inst = TextInstance {
+                let agent = self
+                    .root
+                    .pane(geom.id)
+                    .and_then(|p| p.tabs.get(*i))
+                    .and_then(|t| self.agents.get(&t.id).copied());
+                let mut drew_agent = false;
+                if let Some(agent) = agent {
+                    if let Some(g) = self.font.image_glyph(agent.key(), agent.png()) {
+                        let side = 15.0 * s;
+                        color_texts.push(TextInstance {
                             rect: [
-                                (*cx + 8.0 * s).round(),
-                                (geom.y + (tab_row_h - g.h) * 0.5).round(),
-                                g.w,
-                                g.h,
+                                (*cx + 7.0 * s).round(),
+                                (geom.y + (tab_row_h - side) * 0.5).round(),
+                                side,
+                                side,
                             ],
                             uv: g.uv,
-                            color,
-                        };
-                        if clip_text_x(&mut inst, clip0, clip1) {
-                            texts.push(inst);
+                            color: [1.0; 4],
+                        });
+                        drew_agent = true;
+                    }
+                }
+                if !drew_agent {
+                    if let Some(g) = self.font.icon(Icon::Terminal.ch(), (15.0 * s).round()) {
+                        if g.w > 0.0 {
+                            let mut inst = TextInstance {
+                                rect: [
+                                    (*cx + 8.0 * s).round(),
+                                    (geom.y + (tab_row_h - g.h) * 0.5).round(),
+                                    g.w,
+                                    g.h,
+                                ],
+                                uv: g.uv,
+                                color,
+                            };
+                            if clip_text_x(&mut inst, clip0, clip1) {
+                                texts.push(inst);
+                            }
                         }
                     }
                 }
@@ -2585,6 +2676,7 @@ impl Lumen {
         s: f32,
         rects: &mut Vec<RectInstance>,
         texts: &mut Vec<TextInstance>,
+        color_texts: &mut Vec<TextInstance>,
     ) {
         let right_x = layout.center_x + layout.center_w;
         let inner_x = right_x + RIGHT_PAD * s;
@@ -2896,7 +2988,7 @@ impl Lumen {
                     );
                 }
                 for i in 0..count {
-                    let (title, sub) = {
+                    let (title, sub, kind) = {
                         let row = &self.vault_panel.rows[i];
                         (
                             row.title.clone(),
@@ -2906,6 +2998,7 @@ impl Lumen {
                                 shorten_path(Path::new(&row.project)),
                                 relative_time(row.modified)
                             ),
+                            row.kind.clone(),
                         )
                     };
                     let y = top + i as f32 * row_h - scroll;
@@ -2927,13 +3020,32 @@ impl Lumen {
                         }
                     }
                     let start = texts.len();
-                    self.push_icon(
-                        texts,
-                        Icon::Terminal,
-                        [inner_x + 8.0 * s, y, 16.0 * s, row_h],
-                        icon_px,
-                        text_color,
-                    );
+                    let mut drew_agent = false;
+                    if let Some(agent) = agent_from_kind(&kind) {
+                        if let Some(g) = self.font.image_glyph(agent.key(), agent.png()) {
+                            let side = 16.0 * s;
+                            color_texts.push(TextInstance {
+                                rect: [
+                                    (inner_x + 8.0 * s).round(),
+                                    (y + (row_h - side) * 0.5).round(),
+                                    side,
+                                    side,
+                                ],
+                                uv: g.uv,
+                                color: [1.0; 4],
+                            });
+                            drew_agent = true;
+                        }
+                    }
+                    if !drew_agent {
+                        self.push_icon(
+                            texts,
+                            Icon::Terminal,
+                            [inner_x + 8.0 * s, y, 16.0 * s, row_h],
+                            icon_px,
+                            text_color,
+                        );
+                    }
                     let title = self.fit_label(&title, px, inner_w - 40.0 * s);
                     push_text(
                         &mut self.font,
@@ -3783,6 +3895,112 @@ impl Lumen {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+
+    /// Session ids and shell pids for every tab in every workspace.
+    fn all_session_pids(&self) -> Vec<(u64, u32)> {
+        fn walk(node: &PaneNode, out: &mut Vec<(u64, u32)>) {
+            match node {
+                PaneNode::Leaf(pane) => {
+                    for tab in &pane.tabs {
+                        if let Some(pid) = tab.session.pid() {
+                            out.push((tab.id, pid));
+                        }
+                    }
+                }
+                PaneNode::Split { first, second, .. } => {
+                    walk(first, out);
+                    walk(second, out);
+                }
+                PaneNode::Empty => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, &mut out);
+        for ws in &self.workspaces {
+            if let Some(root) = &ws.root {
+                walk(root, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Match descendant processes of each shell against known coding agents.
+    fn scan_agents(&mut self) {
+        let sessions = self.all_session_pids();
+        if sessions.is_empty() {
+            if !self.agents.is_empty() {
+                self.agents.clear();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
+        let Ok(output) = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,command="])
+            .output()
+        else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut children: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let cmd = parts.collect::<Vec<_>>().join(" ");
+            children.entry(ppid).or_default().push((pid, cmd));
+        }
+        let mut found = HashMap::new();
+        for (session, shell) in sessions {
+            if let Some(agent) = detect_agent(shell, &children) {
+                found.insert(session, agent);
+            }
+        }
+        if found != self.agents {
+            self.agents = found;
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    fn workspace_active_session(&self, idx: usize) -> Option<u64> {
+        if idx == self.workspace_selected {
+            return self.focused_tab().map(|t| t.id);
+        }
+        let ws = self.workspaces.get(idx)?;
+        let root = ws.root.as_ref()?;
+        let pane = root
+            .pane(ws.focused_pane)
+            .unwrap_or_else(|| root.first_pane());
+        pane.active_tab().map(|t| t.id)
+    }
+
+    fn workspace_active_agent(&self, idx: usize) -> Option<AgentIcon> {
+        let session = self.workspace_active_session(idx)?;
+        self.agents.get(&session).copied()
+    }
+
+    /// Display title of a workspace's active tab (OSC title when the
+    /// application set one, otherwise its cwd leaf).
+    fn workspace_active_tab_title(&self, idx: usize) -> Option<String> {
+        let tab = if idx == self.workspace_selected {
+            self.focused_tab()?
+        } else {
+            let ws = self.workspaces.get(idx)?;
+            let root = ws.root.as_ref()?;
+            let pane = root
+                .pane(ws.focused_pane)
+                .unwrap_or_else(|| root.first_pane());
+            pane.active_tab()?
+        };
+        Some(tab_display_title(tab))
     }
 
     /// Working directory of a workspace's active shell. `idx` may refer to a
@@ -5056,6 +5274,10 @@ impl ApplicationHandler<Msg> for Lumen {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if now.duration_since(self.last_agent_scan) >= Duration::from_millis(1200) {
+            self.last_agent_scan = now;
+            self.scan_agents();
+        }
         let mut next = now + Duration::from_millis(530);
         if let Some(until) = self.scrollbar_visible_until {
             if now >= until {
@@ -5207,6 +5429,54 @@ fn shorten_path(path: &Path) -> String {
     }
 }
 
+fn agent_from_kind(kind: &str) -> Option<AgentIcon> {
+    let kind = kind.to_lowercase();
+    if kind.contains("claude") {
+        Some(AgentIcon::Claude)
+    } else if kind.contains("codex") {
+        Some(AgentIcon::Codex)
+    } else if kind.contains("opencode") {
+        Some(AgentIcon::OpenCode)
+    } else {
+        None
+    }
+}
+
+fn detect_agent(shell: u32, children: &HashMap<u32, Vec<(u32, String)>>) -> Option<AgentIcon> {
+    let mut stack = vec![shell];
+    let mut visited = 0usize;
+    while let Some(pid) = stack.pop() {
+        let Some(list) = children.get(&pid) else {
+            continue;
+        };
+        for (child, cmd) in list {
+            if let Some(agent) = agent_from_command(cmd) {
+                return Some(agent);
+            }
+            stack.push(*child);
+        }
+        visited += 1;
+        if visited > 256 {
+            break;
+        }
+    }
+    None
+}
+
+fn agent_from_command(cmd: &str) -> Option<AgentIcon> {
+    for token in cmd.split_whitespace() {
+        let base = token.rsplit('/').next().unwrap_or(token);
+        let base = base.strip_suffix(".exe").unwrap_or(base);
+        match base {
+            "claude" | "claude-code" | "omc" => return Some(AgentIcon::Claude),
+            "codex" | "omx" => return Some(AgentIcon::Codex),
+            "opencode" | "opencode-ai" | "omo" => return Some(AgentIcon::OpenCode),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Encode a mouse report in the format the application asked for.
 fn mouse_sequence(modes: MouseModes, code: u8, press: bool, col: u16, row: u16) -> Vec<u8> {
     let x = col as u32 + 1;
@@ -5284,7 +5554,14 @@ fn tab_display_title(tab: &PaneTab) -> String {
     // tab follows the shell's working directory.
     if let Some(title) = tab.session.terminal.explicit_title() {
         if !title.is_empty() {
-            return title;
+            // OpenCode prefixes its title with "OC | "; the provider icon
+            // already identifies it, so drop the prefix.
+            let title = title
+                .strip_prefix("OC | ")
+                .or_else(|| title.strip_prefix("OC| "))
+                .or_else(|| title.strip_prefix("OC|"))
+                .unwrap_or(&title);
+            return title.to_string();
         }
     }
     tab.session

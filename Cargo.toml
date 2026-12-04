@@ -9,6 +9,7 @@ pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
 portable-pty = "0.9"
 swash = "0.2"
+png = "0.17"
 arboard = "3"
 memmap2 = "0.9"
 
