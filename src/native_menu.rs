@@ -5,10 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use muda::{
-    dpi::{LogicalPosition, Position},
-    CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem,
-};
+use muda::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
@@ -94,19 +91,39 @@ fn build(rows: &[Row]) -> Menu {
 /// Terminal right-click menu, shown at the pointer.
 pub fn show(window: Option<&Window>, copy_enabled: bool) {
     let menu = build(&menu::terminal(copy_enabled));
-    popup(&menu, window, None);
+    popup(&menu, window);
 }
 
 /// Session view menu, anchored below and right-aligned with the ellipsis
 /// button at logical position (`x`, `y`).
+///
+/// `muda`'s positioned popup flips `y` for a non-flipped `NSView`, but winit's
+/// view is flipped (origin at the top-left). Present the menu here with the
+/// view's own coordinates so it lands directly below the button.
 pub fn show_view_menu(window: Option<&Window>, compact: bool, x: f64, y: f64) {
+    use objc2_app_kit::{NSMenu, NSView};
+    use objc2_foundation::NSPoint;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
     let menu = build(&menu::view(compact));
     let x = x - menu_width(&menu);
-    popup(
-        &menu,
-        window,
-        Some(Position::Logical(LogicalPosition::new(x, y))),
-    );
+
+    let Some(window) = window else {
+        return;
+    };
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: both pointers belong to live objects on the main thread: the
+    // view comes from the winit window and the menu is owned by `menu`.
+    unsafe {
+        let view = &*handle.ns_view.as_ptr().cast::<NSView>();
+        let ns_menu = &*menu.ns_menu().cast::<NSMenu>();
+        ns_menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), Some(view));
+    }
 }
 
 /// Right edge anchor: the menu grows to the left of `x`.
@@ -128,7 +145,7 @@ fn menu_width(menu: &Menu) -> f64 {
     }
 }
 
-fn popup(menu: &Menu, window: Option<&Window>, position: Option<Position>) {
+fn popup(menu: &Menu, window: Option<&Window>) {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Some(window) = window else {
@@ -139,7 +156,8 @@ fn popup(menu: &Menu, window: Option<&Window>, position: Option<Position>) {
     };
     if let RawWindowHandle::AppKit(handle) = handle.as_raw() {
         unsafe {
-            menu.show_context_menu_for_nsview(handle.ns_view.as_ptr(), position);
+            // `None` shows the menu at the pointer, in screen coordinates.
+            menu.show_context_menu_for_nsview(handle.ns_view.as_ptr(), None);
         }
     }
 }

@@ -43,6 +43,9 @@ const ICON_BTN: f32 = 22.0;
 const SCROLLBAR_W: f32 = 7.0;
 const SCROLLBAR_W_MAX: f32 = 12.0;
 const RIGHT_PAD: f32 = 12.0;
+/// Fraction of the sidebar text colour used for inactive header tabs and the
+/// session mode pills, so both read as the same muted state.
+const MUTED_TEXT: f32 = 0.62;
 const RIGHT_FIELD_H: f32 = 30.0;
 const RIGHT_ROW_H: f32 = 28.0;
 const VAULT_ROW_H: f32 = 46.0;
@@ -2060,9 +2063,9 @@ impl Lumen {
                 }
             }
             let tab_dim = [
-                icon_color[0] * 0.55,
-                icon_color[1] * 0.55,
-                icon_color[2] * 0.55,
+                icon_color[0] * MUTED_TEXT,
+                icon_color[1] * MUTED_TEXT,
+                icon_color[2] * MUTED_TEXT,
                 icon_color[3],
             ];
             let tab_hover_fill = if self.theme.window_bg[0] > 0.5 {
@@ -2079,9 +2082,9 @@ impl Lumen {
                 } else if hovered {
                     rects.push(round(*pill, tab_hover_fill, 7.0 * s));
                 }
-                // Inactive tabs sit in the muted colour, like the reference.
+                // Same active/muted pair as the session pills.
                 let fg = if active || hovered {
-                    icon_color
+                    self.theme.tab_text
                 } else {
                     tab_dim
                 };
@@ -2105,10 +2108,17 @@ impl Lumen {
                 );
             }
             let xr = self.header_right_x(&layout);
-            if self.icon_hover == Some(Icon::X) {
+            let x_hovered = self.icon_hover == Some(Icon::X);
+            if x_hovered {
                 rects.push(round(xr, self.theme.sidebar_item_hover, 6.0 * s));
             }
-            self.push_icon(&mut texts, Icon::X, xr, icon_px, icon_color);
+            // Same as the tabs: muted until hovered.
+            let x_color = if x_hovered {
+                self.theme.tab_text
+            } else {
+                tab_dim
+            };
+            self.push_icon(&mut texts, Icon::X, xr, icon_px, x_color);
         }
 
         // ---- breadcrumb row -------------------------------------------
@@ -3294,6 +3304,12 @@ impl Lumen {
                 } else {
                     [1.0, 1.0, 1.0, 0.08]
                 };
+                let pill_dim = [
+                    text_color[0] * MUTED_TEXT,
+                    text_color[1] * MUTED_TEXT,
+                    text_color[2] * MUTED_TEXT,
+                    text_color[3],
+                ];
                 for (mode, icon, label, pill) in self.vault_mode_pills(layout) {
                     let selected = self.vault_panel.mode == mode;
                     let hovered = self.vault_panel.mode_hover == Some(mode);
@@ -3302,10 +3318,11 @@ impl Lumen {
                     } else if hovered {
                         rects.push(round(pill, hover_fill, 7.0 * s));
                     }
+                    // Same active/muted pair as the header tabs.
                     let fg = if selected || hovered {
                         self.theme.tab_text
                     } else {
-                        dim
+                        pill_dim
                     };
                     self.push_icon(
                         texts,
@@ -3451,6 +3468,7 @@ impl Lumen {
                 }
                 let text_start = texts.len();
                 let color_start = color_texts.len();
+                let rect_start = rects.len();
                 let mut y = top - scroll;
                 for (idx, item) in items.iter().enumerate() {
                     let h = vault_item_height(item, s, self.vault_panel.compact);
@@ -3694,6 +3712,9 @@ impl Lumen {
                     }
                     y += h;
                 }
+                // Row backgrounds and the time dot must not creep over the
+                // search field when the list is scrolled.
+                clip_rects_rect(rects, rect_start, inner_x, top, inner_x + inner_w, bottom);
                 clip_texts_rect(texts, text_start, inner_x, top, inner_x + inner_w, bottom);
                 clip_texts_rect(
                     color_texts,
@@ -4804,10 +4825,13 @@ impl Lumen {
         let search_y = layout.breadcrumb_h + 8.0 * s + 24.0 * s + 6.0 * s;
         let search_h = 26.0 * s;
         let button_w = 26.0 * s;
-        let search_w = (inner_w - button_w - 4.0 * s).max(40.0);
+        // Nudge the ellipsis 4pt past the panel's inner edge so it sits closer
+        // to the right side; the search field widens to match.
+        let button_x = inner_x + inner_w + 4.0 * s - button_w;
+        let search_w = (button_x - 4.0 * s - inner_x).max(40.0);
         (
             [inner_x, search_y, search_w, search_h],
-            [inner_x + search_w + 4.0 * s, search_y, button_w, search_h],
+            [button_x, search_y, button_w, search_h],
         )
     }
 
@@ -6572,6 +6596,31 @@ fn clip_text_y(inst: &mut TextInstance, y0: f32, y1: f32) -> bool {
     inst.uv = [uv[0], uv[1] + dv * f0, uv[2], uv[1] + dv * f1];
     inst.rect = [x, cy0, w, cy1 - cy0];
     true
+}
+
+fn clip_rects_rect(
+    rects: &mut Vec<RectInstance>,
+    start: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) {
+    let mut i = start;
+    while i < rects.len() {
+        let rect = rects[i].rect;
+        let [x, y, w, h] = rect;
+        if w <= 0.0 || h <= 0.0 || x >= x1 || x + w <= x0 || y >= y1 || y + h <= y0 {
+            rects.remove(i);
+            continue;
+        }
+        let cx0 = x.max(x0);
+        let cx1 = (x + w).min(x1);
+        let cy0 = y.max(y0);
+        let cy1 = (y + h).min(y1);
+        rects[i].rect = [cx0, cy0, cx1 - cx0, cy1 - cy0];
+        i += 1;
+    }
 }
 
 fn clip_texts_rect(
