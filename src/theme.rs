@@ -32,6 +32,10 @@ pub struct Theme {
     pub sidebar_item_hover: Rgba,
     pub workspace_selected: Rgba,
     pub panel_input_bg: Rgba,
+    /// Opaque popup surface (the in-window menu must not let content show
+    /// through, or its hairline border looks soft).
+    pub menu_bg: Rgba,
+    pub menu_border: Rgba,
     pub folder_icon: Rgba,
     pub palette: [Rgba; 16],
 }
@@ -55,6 +59,8 @@ impl Default for Theme {
             sidebar_item_hover: srgb(0x353740, 1.0),
             workspace_selected: srgb(0x353740, 1.0),
             panel_input_bg: srgb(0x26272b, 1.0),
+            menu_bg: srgb(0x2c2c2e, 1.0),
+            menu_border: srgb(0xffffff, 0.12),
             folder_icon: srgb(0x3aa0f5, 1.0),
             palette: [
                 srgb(0x1b1b1f, 1.0), // black
@@ -98,6 +104,8 @@ impl Theme {
             sidebar_item_hover: srgb(0xe6e4df, 1.0),
             workspace_selected: srgb(0xe6e4df, 1.0),
             panel_input_bg: srgb(0xe8e6e1, 1.0),
+            menu_bg: srgb(0xf5f4f1, 1.0),
+            menu_border: srgb(0x000000, 0.12),
             folder_icon: srgb(0x2f7fdd, 1.0),
             palette: [
                 srgb(0x24242a, 1.0), // black

@@ -3,7 +3,10 @@
 
 mod font;
 mod input;
+mod menu;
+#[cfg(target_os = "macos")]
 mod native_menu;
+mod popup_menu;
 mod render;
 mod session;
 mod terminal;
@@ -89,6 +92,7 @@ enum Icon {
     ChevronDown,
     ChevronRight,
     Ellipsis,
+    Check,
 }
 
 impl Icon {
@@ -121,6 +125,7 @@ impl Icon {
             Icon::ChevronDown => '\u{e06d}',
             Icon::ChevronRight => '\u{e06f}',
             Icon::Ellipsis => '\u{e0b6}',
+            Icon::Check => '\u{e06c}',
         }
     }
 }
@@ -666,34 +671,6 @@ pub enum MenuAction {
     Autofill,
 }
 
-struct MenuEntry {
-    action: MenuAction,
-    label: &'static str,
-}
-
-const MENU_ITEMS: [MenuEntry; 5] = [
-    MenuEntry {
-        action: MenuAction::Copy,
-        label: "复制",
-    },
-    MenuEntry {
-        action: MenuAction::Paste,
-        label: "粘贴",
-    },
-    MenuEntry {
-        action: MenuAction::SplitRow,
-        label: "水平拆分",
-    },
-    MenuEntry {
-        action: MenuAction::SplitColumn,
-        label: "垂直拆分",
-    },
-    MenuEntry {
-        action: MenuAction::Autofill,
-        label: "自动填充",
-    },
-];
-
 #[derive(Clone, Copy)]
 struct PaneDrag {
     key: u64,
@@ -771,6 +748,8 @@ struct Lumen {
     right_tab_anim: HashMap<usize, f32>,
     /// Show the session-view menu once the current click is released.
     vault_menu_pending: bool,
+    /// In-window menu used on platforms without a native one.
+    popup: Option<popup_menu::PopupMenu>,
     sidebar_collapsed: bool,
     right_collapsed: bool,
     /// Whether the window currently occupies less than the full screen; used
@@ -796,6 +775,7 @@ struct Lumen {
 
 impl Lumen {
     fn new(proxy: EventLoopProxy<Msg>) -> Self {
+        #[cfg(target_os = "macos")]
         native_menu::set_proxy(proxy.clone());
         Self {
             proxy,
@@ -895,6 +875,7 @@ impl Lumen {
             right_tab_drag: None,
             right_tab_anim: HashMap::new(),
             vault_menu_pending: false,
+            popup: None,
             sidebar_collapsed: false,
             right_collapsed: false,
             was_fullscreen: false,
@@ -1685,6 +1666,43 @@ impl Lumen {
                 w.request_redraw();
             }
         }
+    }
+
+    fn handle_popup_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        if self.popup.is_none() {
+            return false;
+        }
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.popup = None;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if let Some(popup) = self.popup.as_mut() {
+                    popup.step(true);
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                if let Some(popup) = self.popup.as_mut() {
+                    popup.step(false);
+                }
+            }
+            Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                if let Some(command) = self
+                    .popup
+                    .as_ref()
+                    .and_then(|popup| popup.command_of_hover())
+                {
+                    self.popup = None;
+                    self.run_menu_command(command);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+        true
     }
 
     fn handle_key(&mut self, el: &ActiveEventLoop, event: &winit::event::KeyEvent) {
@@ -2918,6 +2936,14 @@ impl Lumen {
             }
         }
 
+        self.draw_popup_menu(
+            s,
+            size.width as f32,
+            size.height as f32,
+            &mut over_rects,
+            &mut over_texts,
+        );
+
         let uploads = self.font.take_uploads();
         let color_uploads = self.font.take_color_uploads();
         if let Some(r) = self.renderer.as_mut() {
@@ -2935,6 +2961,48 @@ impl Lumen {
         }
         self.sync_title();
         self.hover_hit(layout);
+    }
+
+    fn draw_popup_menu(
+        &mut self,
+        s: f32,
+        w: f32,
+        h: f32,
+        over_rects: &mut Vec<RectInstance>,
+        over_texts: &mut Vec<TextInstance>,
+    ) {
+        if let Some(popup) = self.popup.as_mut() {
+            popup.draw(
+                &mut self.font,
+                &self.theme,
+                s,
+                [w, h],
+                over_rects,
+                over_texts,
+            );
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn open_popup(&mut self, rows: Vec<menu::Row>, anchor: [f32; 2], right_aligned: bool) {
+        self.popup = Some(popup_menu::PopupMenu::new(rows, anchor, right_aligned, 0.0));
+        if let Some(w) = &self.window {
+            w.set_cursor(CursorIcon::Default);
+            w.request_redraw();
+        }
+    }
+
+    fn run_menu_command(&mut self, command: menu::Command) {
+        match command {
+            menu::Command::Terminal(action) => self.run_menu_action(action),
+            menu::Command::View(compact) => {
+                self.vault_panel.compact = compact;
+                self.vault_panel.scroll = 0.0;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+        }
     }
 
     fn draw_right_panel(
@@ -3668,6 +3736,18 @@ impl Lumen {
     fn hover_hit(&mut self, layout: Layout) {
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
+        if self.popup.is_some() {
+            let changed = self
+                .popup
+                .as_mut()
+                .is_some_and(|popup| popup.hover_at(mx, my));
+            if changed {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
 
         let mut icon_hover = None;
         for (icon, r) in self.header_left_icons(&layout) {
@@ -5040,7 +5120,15 @@ impl Lumen {
         }
 
         self.focus_pane(geom.id);
-        native_menu::show(self.window.as_deref(), self.selection.is_some());
+        let copy_enabled = self.selection.is_some();
+        #[cfg(target_os = "macos")]
+        native_menu::show(self.window.as_deref(), copy_enabled);
+        #[cfg(not(target_os = "macos"))]
+        self.open_popup(
+            menu::terminal(copy_enabled),
+            [self.mouse.x as f32, self.mouse.y as f32],
+            false,
+        );
     }
 
     fn run_menu_action(&mut self, action: MenuAction) {
@@ -5065,6 +5153,29 @@ impl Lumen {
         let layout = self.layout();
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
+        if self.popup.is_some() {
+            let inside = self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.contains(mx, my));
+            if inside {
+                if let Some(command) = self
+                    .popup
+                    .as_ref()
+                    .and_then(|popup| popup.hit(mx, my))
+                    .and_then(|index| self.popup.as_ref().and_then(|p| p.command_at(index)))
+                {
+                    self.popup = None;
+                    self.run_menu_command(command);
+                }
+                return;
+            }
+            self.popup = None;
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
         self.find_panel.focused = false;
         self.vault_panel.focused = false;
 
@@ -5314,6 +5425,10 @@ impl Lumen {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        // Menus are short; keep the wheel from leaking to the terminal below.
+        if self.popup.is_some() {
+            return;
+        }
         // Mouse-tracking applications (TUIs) receive wheel events themselves.
         let up = match delta {
             MouseScrollDelta::LineDelta(_, y) => y > 0.0,
@@ -5840,6 +5955,7 @@ impl ApplicationHandler<Msg> for Lumen {
             }
             WindowEvent::Focused(f) => {
                 self.focused = f;
+                self.popup = None;
                 self.press_cell = None;
                 self.scroll_drag = None;
                 self.workspace_scroll_drag = None;
@@ -5856,6 +5972,18 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = position;
                 let layout = self.layout();
+                if self.popup.is_some() {
+                    let changed = self
+                        .popup
+                        .as_mut()
+                        .is_some_and(|popup| popup.hover_at(position.x as f32, position.y as f32));
+                    if changed {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 if let Some(mut drag) = self.right_tab_drag {
                     drag.pointer_x = position.x as f32;
                     self.right_tab_drag = Some(drag);
@@ -5960,6 +6088,18 @@ impl ApplicationHandler<Msg> for Lumen {
                 button: MouseButton::Right,
                 ..
             } => {
+                if let Some(popup) = self.popup.take() {
+                    let inside = popup.contains(self.mouse.x as f32, self.mouse.y as f32);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    if !inside {
+                        // Same as winc: a right-click outside closes the old
+                        // menu and opens a new one at the pointer.
+                        self.on_right_click();
+                    }
+                    return;
+                }
                 if self.forward_terminal_mouse(2, true, false) {
                     self.terminal_mouse_button = Some(2);
                     return;
@@ -5976,15 +6116,26 @@ impl ApplicationHandler<Msg> for Lumen {
                     let layout = self.layout();
                     let s = layout.s;
                     let (_, button) = self.vault_search_rects(&layout);
-                    // Logical points, top-left origin.
-                    let x = ((button[0] + button[2]) / s) as f64;
-                    let y = ((button[1] + button[3]) / s + 4.0) as f64;
-                    native_menu::show_view_menu(
-                        self.window.as_deref(),
-                        self.vault_panel.compact,
-                        x,
-                        y,
-                    );
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Logical points, top-left origin.
+                        let x = ((button[0] + button[2]) / s) as f64;
+                        let y = ((button[1] + button[3]) / s + 4.0) as f64;
+                        native_menu::show_view_menu(
+                            self.window.as_deref(),
+                            self.vault_panel.compact,
+                            x,
+                            y,
+                        );
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        self.open_popup(
+                            menu::view(self.vault_panel.compact),
+                            [button[0] + button[2], button[1] + button[3] + 4.0 * s],
+                            true,
+                        );
+                    }
                     return;
                 }
                 self.right_tab_drag = None;
@@ -6039,7 +6190,7 @@ impl ApplicationHandler<Msg> for Lumen {
                 self.on_wheel(delta);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
+                if event.state == ElementState::Pressed && !self.handle_popup_key(&event) {
                     self.handle_key(event_loop, &event);
                 }
             }
@@ -6140,11 +6291,7 @@ impl ApplicationHandler<Msg> for Lumen {
             }
             Msg::MenuAction(action) => self.run_menu_action(action),
             Msg::VaultView(compact) => {
-                self.vault_panel.compact = compact;
-                self.vault_panel.scroll = 0.0;
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
+                self.run_menu_command(menu::Command::View(compact));
             }
             Msg::FindResults(generation, results) => {
                 if generation == self.find_panel.generation {
