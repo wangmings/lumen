@@ -3,7 +3,6 @@
 
 mod font;
 mod input;
-#[cfg(target_os = "macos")]
 mod native_menu;
 mod render;
 mod session;
@@ -57,6 +56,7 @@ pub enum Msg {
     FindResults(u64, Vec<FileEntry>),
     VaultResults(Vec<VaultRow>),
     Agents(HashMap<u64, AgentIcon>),
+    VaultView(bool),
 }
 
 /// Lucide glyphs embedded from `assets/fonts/lucide.ttf`.
@@ -88,6 +88,7 @@ enum Icon {
     Clock,
     ChevronDown,
     ChevronRight,
+    Ellipsis,
 }
 
 impl Icon {
@@ -119,6 +120,7 @@ impl Icon {
             Icon::Clock => '\u{e087}',
             Icon::ChevronDown => '\u{e06d}',
             Icon::ChevronRight => '\u{e06f}',
+            Icon::Ellipsis => '\u{e0b6}',
         }
     }
 }
@@ -258,6 +260,9 @@ struct VaultPanel {
     loading: bool,
     mode: VaultMode,
     mode_hover: Option<VaultMode>,
+    /// Compact rows hide the project subtitle.
+    compact: bool,
+    menu_button_hover: bool,
     query: String,
     preedit: String,
     focused: bool,
@@ -764,6 +769,8 @@ struct Lumen {
     right_tab_drag: Option<RightTabDrag>,
     /// Animated x position per tab id while tabs glide.
     right_tab_anim: HashMap<usize, f32>,
+    /// Show the session-view menu once the current click is released.
+    vault_menu_pending: bool,
     sidebar_collapsed: bool,
     right_collapsed: bool,
     /// Whether the window currently occupies less than the full screen; used
@@ -789,7 +796,6 @@ struct Lumen {
 
 impl Lumen {
     fn new(proxy: EventLoopProxy<Msg>) -> Self {
-        #[cfg(target_os = "macos")]
         native_menu::set_proxy(proxy.clone());
         Self {
             proxy,
@@ -855,6 +861,8 @@ impl Lumen {
                 loading: false,
                 mode: VaultMode::Recent,
                 mode_hover: None,
+                compact: false,
+                menu_button_hover: false,
                 query: String::new(),
                 preedit: String::new(),
                 focused: false,
@@ -886,6 +894,7 @@ impl Lumen {
             right_order: vec![0, 1, 2, 3],
             right_tab_drag: None,
             right_tab_anim: HashMap::new(),
+            vault_menu_pending: false,
             sidebar_collapsed: false,
             right_collapsed: false,
             was_fullscreen: false,
@@ -3210,8 +3219,6 @@ impl Lumen {
             }
             2 => {
                 // Sessions: recent / folder / agent grouped browser.
-                let seg_y = layout.breadcrumb_h + 8.0 * s;
-                let seg_h = 24.0 * s;
                 let seg_px = (12.5 * s).round();
                 let seg_label_px = (12.0 * s).round();
                 let hover_fill = if self.theme.window_bg[0] > 0.5 {
@@ -3255,22 +3262,33 @@ impl Lumen {
                     );
                 }
 
-                // Search field.
-                let search_y = seg_y + seg_h + 6.0 * s;
-                let search_h = 26.0 * s;
-                rects.push(round(
-                    [inner_x, search_y, inner_w, search_h],
-                    self.theme.panel_input_bg,
-                    7.0 * s,
-                ));
+                // Search field plus its trailing ellipsis menu button.
+                let (search, button) = self.vault_search_rects(layout);
+                let (search_x, search_y, search_w, search_h) =
+                    (search[0], search[1], search[2], search[3]);
+                rects.push(round(search, self.theme.panel_input_bg, 7.0 * s));
                 self.push_icon(
                     texts,
                     Icon::Search,
-                    [inner_x + 7.0 * s, search_y, 14.0 * s, search_h],
+                    [search_x + 7.0 * s, search_y, 14.0 * s, search_h],
                     (13.0 * s).round(),
                     text_color,
                 );
-                let text_x = inner_x + 28.0 * s;
+                if self.vault_panel.menu_button_hover {
+                    rects.push(round(button, self.theme.sidebar_item_hover, 7.0 * s));
+                }
+                self.push_icon(
+                    texts,
+                    Icon::Ellipsis,
+                    [button[0] + 6.0 * s, button[1], 14.0 * s, button[3]],
+                    (13.0 * s).round(),
+                    if self.vault_panel.menu_button_hover {
+                        text_color
+                    } else {
+                        dim
+                    },
+                );
+                let text_x = search_x + 28.0 * s;
                 let search_px = (12.0 * s).round();
                 let search_base = search_y
                     + (search_h + self.font.ui_ascent_at(search_px)
@@ -3304,7 +3322,7 @@ impl Lumen {
                         });
                     }
                 } else {
-                    let label = self.fit_label(&query, search_px, inner_w - 40.0 * s);
+                    let label = self.fit_label(&query, search_px, search_w - 40.0 * s);
                     push_text(
                         &mut self.font,
                         texts,
@@ -3317,7 +3335,7 @@ impl Lumen {
                     );
                     if self.vault_panel.focused && self.cursor_on {
                         let cx = (text_x + self.font.text_width(&label, search_px) + s)
-                            .min(inner_x + inner_w - 28.0 * s);
+                            .min(search_x + search_w - 28.0 * s);
                         rects.push(RectInstance {
                             rect: [cx.round(), (search_y + 7.0 * s).round(), 1.5 * s, 14.0 * s],
                             color: self.theme.sidebar_text,
@@ -3328,7 +3346,7 @@ impl Lumen {
                     self.push_icon(
                         texts,
                         Icon::X,
-                        [inner_x + inner_w - 22.0 * s, search_y, 14.0 * s, search_h],
+                        [search_x + search_w - 22.0 * s, search_y, 14.0 * s, search_h],
                         (12.0 * s).round(),
                         dim,
                     );
@@ -3337,7 +3355,10 @@ impl Lumen {
                 // Grouped list.
                 let top = search_y + search_h + 6.0 * s;
                 let items = self.vault_items();
-                let total: f32 = items.iter().map(|it| vault_item_height(it, s)).sum();
+                let total: f32 = items
+                    .iter()
+                    .map(|it| vault_item_height(it, s, self.vault_panel.compact))
+                    .sum();
                 let max_scroll = (total - (bottom - top)).max(0.0);
                 self.vault_panel.scroll = self.vault_panel.scroll.clamp(0.0, max_scroll);
                 let scroll = self.vault_panel.scroll;
@@ -3364,7 +3385,7 @@ impl Lumen {
                 let color_start = color_texts.len();
                 let mut y = top - scroll;
                 for (idx, item) in items.iter().enumerate() {
-                    let h = vault_item_height(item, s);
+                    let h = vault_item_height(item, s, self.vault_panel.compact);
                     if y >= bottom {
                         break;
                     }
@@ -3464,6 +3485,7 @@ impl Lumen {
                                 );
                             }
                             VaultItem::Row { row } => {
+                                let compact = self.vault_panel.compact;
                                 let (kind, title, folder, branch, modified) = {
                                     let r = &self.vault_panel.rows[*row];
                                     (
@@ -3485,14 +3507,27 @@ impl Lumen {
                                         ));
                                     }
                                 }
+                                let title_px = (12.0 * s).round();
+                                let title_ascent = self.font.ui_ascent_at(title_px);
+                                let title_descent = self.font.ui_descent_at(title_px);
+                                let title_base = if compact {
+                                    y + (h + title_ascent - title_descent) * 0.5
+                                } else {
+                                    y + 20.0 * s
+                                };
                                 if let Some(agent) = agent_from_kind(&kind) {
                                     if let Some(g) = self.font.image_glyph(agent.key(), agent.png())
                                     {
                                         let side = 16.0 * s;
+                                        let icon_y = if compact {
+                                            y + (h - side) * 0.5
+                                        } else {
+                                            y + 7.0 * s
+                                        };
                                         color_texts.push(TextInstance {
                                             rect: [
                                                 (inner_x + 10.0 * s).round(),
-                                                (y + 7.0 * s).round(),
+                                                icon_y.round(),
                                                 side,
                                                 side,
                                             ],
@@ -3503,20 +3538,25 @@ impl Lumen {
                                 }
                                 let time = relative_time(modified);
                                 let time_w = self.font.text_width(&time, small);
+                                let time_ascent = self.font.ui_ascent_at(small);
+                                let time_descent = self.font.ui_descent_at(small);
+                                let time_base = if compact {
+                                    y + (h + time_ascent - time_descent) * 0.5
+                                } else {
+                                    y + 20.0 * s
+                                };
                                 push_text(
                                     &mut self.font,
                                     texts,
                                     0,
                                     &time,
                                     (inner_x + inner_w - 8.0 * s - time_w).round(),
-                                    (y + 20.0 * s).round(),
+                                    time_base.round(),
                                     small,
                                     dim,
                                 );
                                 // Rounded rect dot, centred on the time text.
-                                let time_ascent = self.font.ui_ascent_at(small);
-                                let time_descent = self.font.ui_descent_at(small);
-                                let time_center = y + 20.0 * s - (time_ascent - time_descent) * 0.5;
+                                let time_center = time_base - (time_ascent - time_descent) * 0.5;
                                 let dot = 5.0 * s;
                                 rects.push(round(
                                     [
@@ -3529,7 +3569,6 @@ impl Lumen {
                                     dot * 0.5,
                                 ));
                                 let title_w = (inner_w - 30.0 * s - 70.0 * s).max(10.0);
-                                let title_px = (12.0 * s).round();
                                 let title = self.fit_label(&title, title_px, title_w);
                                 push_text(
                                     &mut self.font,
@@ -3537,26 +3576,28 @@ impl Lumen {
                                     0,
                                     &title,
                                     (inner_x + 30.0 * s).round(),
-                                    (y + 20.0 * s).round(),
+                                    title_base.round(),
                                     title_px,
                                     text_color,
                                 );
-                                let sub = if branch.is_empty() {
-                                    folder.clone()
-                                } else {
-                                    format!("{} · {}", folder, branch)
-                                };
-                                let sub = self.fit_label(&sub, small, inner_w - 38.0 * s);
-                                push_text(
-                                    &mut self.font,
-                                    texts,
-                                    0,
-                                    &sub,
-                                    (inner_x + 30.0 * s).round(),
-                                    (y + 36.0 * s).round(),
-                                    small,
-                                    dim,
-                                );
+                                if !compact {
+                                    let sub = if branch.is_empty() {
+                                        folder.clone()
+                                    } else {
+                                        format!("{} · {}", folder, branch)
+                                    };
+                                    let sub = self.fit_label(&sub, small, inner_w - 38.0 * s);
+                                    push_text(
+                                        &mut self.font,
+                                        texts,
+                                        0,
+                                        &sub,
+                                        (inner_x + 30.0 * s).round(),
+                                        (y + 36.0 * s).round(),
+                                        small,
+                                        dim,
+                                    );
+                                }
                             }
                             VaultItem::More { .. } => {
                                 if self.vault_panel.hover == Some(idx) {
@@ -3649,6 +3690,17 @@ impl Lumen {
             }
         }
         if self.right_selected == 2 {
+            let (_, button_rect) = self.vault_search_rects(&layout);
+            let button_hover = mx >= button_rect[0]
+                && mx <= button_rect[0] + button_rect[2]
+                && my >= button_rect[1]
+                && my <= button_rect[1] + button_rect[3];
+            if button_hover != self.vault_panel.menu_button_hover {
+                self.vault_panel.menu_button_hover = button_hover;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             let mut mode_hover = None;
             for (mode, _, _, pill) in self.vault_mode_pills(&layout) {
                 if mx >= pill[0]
@@ -3713,7 +3765,7 @@ impl Lumen {
                     let items = self.vault_items();
                     let mut y = top - self.vault_panel.scroll;
                     for (idx, item) in items.iter().enumerate() {
-                        let h = vault_item_height(item, s);
+                        let h = vault_item_height(item, s, self.vault_panel.compact);
                         if my >= y && my < y + h {
                             if matches!(item, VaultItem::Row { .. } | VaultItem::More { .. }) {
                                 vault_hover = Some(idx);
@@ -4663,6 +4715,22 @@ impl Lumen {
         out
     }
 
+    /// Search field gets a trailing ellipsis button, so it is slightly
+    /// narrower than the panel.
+    fn vault_search_rects(&self, layout: &Layout) -> ([f32; 4], [f32; 4]) {
+        let s = layout.s;
+        let inner_x = layout.center_x + layout.center_w + RIGHT_PAD * s;
+        let inner_w = (layout.right_w - 2.0 * RIGHT_PAD * s).max(1.0);
+        let search_y = layout.breadcrumb_h + 8.0 * s + 24.0 * s + 6.0 * s;
+        let search_h = 26.0 * s;
+        let button_w = 26.0 * s;
+        let search_w = (inner_w - button_w - 4.0 * s).max(40.0);
+        (
+            [inner_x, search_y, search_w, search_h],
+            [inner_x + search_w + 4.0 * s, search_y, button_w, search_h],
+        )
+    }
+
     fn vault_items(&self) -> Vec<VaultItem> {
         let panel = &self.vault_panel;
         let query = panel.query.trim().to_lowercase();
@@ -4778,8 +4846,6 @@ impl Lumen {
     fn on_vault_click(&mut self, layout: &Layout, mx: f32, my: f32) {
         let s = layout.s;
         let right_x = layout.center_x + layout.center_w;
-        let inner_x = right_x + RIGHT_PAD * s;
-        let inner_w = (layout.right_w - 2.0 * RIGHT_PAD * s).max(1.0);
         let seg_y = layout.breadcrumb_h + 8.0 * s;
         let seg_h = 24.0 * s;
         if my >= seg_y && my <= seg_y + seg_h {
@@ -4797,10 +4863,22 @@ impl Lumen {
             }
             return;
         }
-        let search_y = seg_y + seg_h + 6.0 * s;
-        let search_h = 26.0 * s;
-        if my >= search_y && my <= search_y + search_h {
-            if !self.vault_panel.query.is_empty() && mx >= inner_x + inner_w - 28.0 * s {
+        let (search, button) = self.vault_search_rects(layout);
+        // Ellipsis button opens the native session-view menu on release.
+        if mx >= button[0]
+            && mx <= button[0] + button[2]
+            && my >= button[1]
+            && my <= button[1] + button[3]
+        {
+            self.vault_menu_pending = true;
+            return;
+        }
+        if mx >= search[0]
+            && mx <= search[0] + search[2]
+            && my >= search[1]
+            && my <= search[1] + search[3]
+        {
+            if !self.vault_panel.query.is_empty() && mx >= search[0] + search[2] - 28.0 * s {
                 self.vault_panel.query.clear();
                 self.vault_panel.scroll = 0.0;
             } else {
@@ -4835,7 +4913,7 @@ impl Lumen {
         let items = self.vault_items();
         let mut y = top - self.vault_panel.scroll;
         for item in items {
-            let h = vault_item_height(&item, s);
+            let h = vault_item_height(&item, s, self.vault_panel.compact);
             if my >= y && my < y + h {
                 match item {
                     VaultItem::Group { key, .. } => {
@@ -4962,8 +5040,7 @@ impl Lumen {
         }
 
         self.focus_pane(geom.id);
-        #[cfg(target_os = "macos")]
-        native_menu::show(self.selection.is_some());
+        native_menu::show(self.window.as_deref(), self.selection.is_some());
     }
 
     fn run_menu_action(&mut self, action: MenuAction) {
@@ -5282,7 +5359,10 @@ impl Lumen {
             let bottom = layout.h - 8.0 * s;
             let max_scroll = if self.right_selected == 2 {
                 let items = self.vault_items();
-                let total: f32 = items.iter().map(|it| vault_item_height(it, s)).sum();
+                let total: f32 = items
+                    .iter()
+                    .map(|it| vault_item_height(it, s, self.vault_panel.compact))
+                    .sum();
                 (total - (bottom - top)).max(0.0)
             } else {
                 let row_h = right_row_height(self.right_selected, s);
@@ -5891,6 +5971,22 @@ impl ApplicationHandler<Msg> for Lumen {
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.vault_menu_pending {
+                    self.vault_menu_pending = false;
+                    let layout = self.layout();
+                    let s = layout.s;
+                    let (_, button) = self.vault_search_rects(&layout);
+                    // Logical points, top-left origin.
+                    let x = ((button[0] + button[2]) / s) as f64;
+                    let y = ((button[1] + button[3]) / s + 4.0) as f64;
+                    native_menu::show_view_menu(
+                        self.window.as_deref(),
+                        self.vault_panel.compact,
+                        x,
+                        y,
+                    );
+                    return;
+                }
                 self.right_tab_drag = None;
                 if let Some(btn) = self.terminal_mouse_button.take() {
                     self.press_cell = None;
@@ -6043,6 +6139,13 @@ impl ApplicationHandler<Msg> for Lumen {
                 }
             }
             Msg::MenuAction(action) => self.run_menu_action(action),
+            Msg::VaultView(compact) => {
+                self.vault_panel.compact = compact;
+                self.vault_panel.scroll = 0.0;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             Msg::FindResults(generation, results) => {
                 if generation == self.find_panel.generation {
                     self.find_panel.results = results;
@@ -6227,10 +6330,16 @@ fn right_row_height(tab: usize, s: f32) -> f32 {
     }
 }
 
-fn vault_item_height(item: &VaultItem, s: f32) -> f32 {
+fn vault_item_height(item: &VaultItem, s: f32, compact: bool) -> f32 {
     match item {
         VaultItem::Group { .. } => 36.0 * s,
-        VaultItem::Row { .. } => VAULT_ROW_H * s,
+        VaultItem::Row { .. } => {
+            if compact {
+                32.0 * s
+            } else {
+                VAULT_ROW_H * s
+            }
+        }
         VaultItem::More { .. } => 24.0 * s,
     }
 }

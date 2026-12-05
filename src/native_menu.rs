@@ -1,133 +1,234 @@
-//! Native macOS terminal context menu.
+//! Native context menus for every desktop platform, backed by `muda`.
 //!
-//! Uses the system `NSMenu` so its background, separators, hover and
-//! vibrancy match the rest of macOS (and cmux) instead of a hand-drawn
-//! approximation.
+//! `muda` maps onto `NSMenu` on macOS, Win32 popup menus on Windows and GTK
+//! menus on Linux, so each platform draws the menu with its own system
+//! styling (background, blur, separators, hover and checkmarks) instead of a
+//! hand-drawn approximation.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use objc2::rc::Retained;
-use objc2::{define_class, msg_send, sel, AnyThread};
-use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSView,
+use muda::{
+    dpi::{LogicalPosition, Position},
+    CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem,
 };
-use objc2_foundation::{MainThreadMarker, NSObject, NSString};
+use winit::event_loop::EventLoopProxy;
+use winit::window::Window;
 
 use crate::{MenuAction, Msg, MENU_ITEMS};
 
-static MENU_PROXY: Mutex<Option<winit::event_loop::EventLoopProxy<Msg>>> = Mutex::new(None);
+const TERM_PREFIX: &str = "lumen.term.";
+const VIEW_HEADER_ID: &str = "lumen.view.header";
+const VIEW_DEFAULT_ID: &str = "lumen.view.default";
+const VIEW_COMPACT_ID: &str = "lumen.view.compact";
 
-pub fn set_proxy(proxy: winit::event_loop::EventLoopProxy<Msg>) {
+static MENU_PROXY: Mutex<Option<EventLoopProxy<Msg>>> = Mutex::new(None);
+
+pub fn set_proxy(proxy: EventLoopProxy<Msg>) {
     if let Ok(mut slot) = MENU_PROXY.lock() {
         *slot = Some(proxy);
     }
+    // Route every item activation through the winit event loop.
+    MenuEvent::set_event_handler(Some(Arc::new(|event: MenuEvent| {
+        dispatch(event.id.as_ref());
+    })));
 }
 
-fn dispatch(action: MenuAction) {
-    if let Ok(slot) = MENU_PROXY.lock() {
-        if let Some(proxy) = slot.as_ref() {
-            let _ = proxy.send_event(Msg::MenuAction(action));
-        }
-    }
-}
-
-define_class!(
-    // SAFETY: NSObject has no subclassing requirements and we only expose a
-    // single action method that reads the item tag.
-    #[unsafe(super(NSObject))]
-    #[name = "LumenMenuTarget"]
-    #[ivars = ()]
-    struct MenuTarget;
-
-    impl MenuTarget {
-        #[unsafe(method(handleMenu:))]
-        fn handle_menu(&self, sender: &NSMenuItem) {
-            let tag = sender.tag();
-            if tag >= 0 {
-                if let Some(entry) = MENU_ITEMS.get(tag as usize) {
-                    dispatch(entry.action);
-                }
-            }
-        }
-    }
-);
-
-impl MenuTarget {
-    fn new() -> Retained<Self> {
-        let this = Self::alloc().set_ivars(());
-        unsafe { msg_send![super(this), init] }
-    }
-}
-
-fn symbol_name(action: MenuAction) -> &'static str {
-    match action {
-        MenuAction::Copy => "doc.on.doc",
-        MenuAction::Paste => "doc.on.clipboard",
-        MenuAction::SplitRow => "rectangle.split.1x2",
-        MenuAction::SplitColumn => "rectangle.split.2x1",
-        MenuAction::Autofill => "sparkles",
-    }
-}
-
-fn key_equivalent(action: MenuAction) -> Option<(&'static str, NSEventModifierFlags)> {
-    match action {
-        MenuAction::Copy => Some(("c", NSEventModifierFlags::Command)),
-        MenuAction::Paste => Some(("v", NSEventModifierFlags::Command)),
-        MenuAction::SplitRow => Some((
-            "D",
-            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-        )),
-        MenuAction::SplitColumn => Some(("d", NSEventModifierFlags::Command)),
-        MenuAction::Autofill => None,
-    }
-}
-
-pub fn show(copy_enabled: bool) {
-    let Some(mtm) = MainThreadMarker::new() else {
+fn dispatch(id: &str) {
+    let msg = if id == VIEW_DEFAULT_ID {
+        Msg::VaultView(false)
+    } else if id == VIEW_COMPACT_ID {
+        Msg::VaultView(true)
+    } else if let Some(rest) = id.strip_prefix(TERM_PREFIX) {
+        let Some(entry) = rest
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| MENU_ITEMS.get(index))
+        else {
+            return;
+        };
+        Msg::MenuAction(entry.action)
+    } else {
         return;
     };
-    let target = MenuTarget::new();
-    let menu = NSMenu::new(mtm);
-    menu.setAutoenablesItems(false);
+    if let Ok(slot) = MENU_PROXY.lock() {
+        if let Some(proxy) = slot.as_ref() {
+            let _ = proxy.send_event(msg);
+        }
+    }
+}
 
+fn accelerator(action: MenuAction) -> Option<muda::accelerator::Accelerator> {
+    let text = match action {
+        MenuAction::Copy => "CmdOrCtrl+C",
+        MenuAction::Paste => "CmdOrCtrl+V",
+        MenuAction::SplitRow => "CmdOrCtrl+Shift+D",
+        MenuAction::SplitColumn => "CmdOrCtrl+D",
+        MenuAction::Autofill => return None,
+    };
+    text.parse().ok()
+}
+
+fn terminal_menu(copy_enabled: bool) -> Menu {
+    let menu = Menu::new();
     for (index, entry) in MENU_ITEMS.iter().enumerate() {
         if index == 2 || index == 4 {
-            menu.addItem(&NSMenuItem::separatorItem(mtm));
-        }
-        let item = NSMenuItem::new(mtm);
-        item.setTitle(&NSString::from_str(entry.label));
-        unsafe {
-            item.setAction(Some(sel!(handleMenu:)));
-            item.setTarget(Some(&target));
-        }
-        item.setTag(index as isize);
-        if let Some((key, mask)) = key_equivalent(entry.action) {
-            item.setKeyEquivalent(&NSString::from_str(key));
-            item.setKeyEquivalentModifierMask(mask);
-        }
-        if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str(symbol_name(entry.action)),
-            None,
-        ) {
-            item.setImage(Some(&image));
+            let _ = menu.append(&PredefinedMenuItem::separator());
         }
         let enabled = match entry.action {
             MenuAction::Copy => copy_enabled,
             _ => true,
         };
-        item.setEnabled(enabled);
-        menu.addItem(&item);
+        let item = MenuItem::with_id(
+            format!("{TERM_PREFIX}{index}"),
+            entry.label,
+            enabled,
+            accelerator(entry.action),
+        );
+        let _ = menu.append(&item);
+    }
+    menu
+}
+
+/// Terminal right-click menu, shown at the pointer.
+pub fn show(window: Option<&Window>, copy_enabled: bool) {
+    let menu = terminal_menu(copy_enabled);
+    popup(&menu, window, None);
+}
+
+/// Session view menu, anchored below and right-aligned with the ellipsis
+/// button at logical position (`x`, `y`).
+pub fn show_view_menu(window: Option<&Window>, compact: bool, x: f64, y: f64) {
+    let menu = Menu::new();
+    let _ = menu.append(&MenuItem::with_id(VIEW_HEADER_ID, "会话视图", false, None));
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&CheckMenuItem::with_id(
+        VIEW_DEFAULT_ID,
+        "默认视图",
+        true,
+        !compact,
+        None,
+    ));
+    let _ = menu.append(&CheckMenuItem::with_id(
+        VIEW_COMPACT_ID,
+        "紧凑视图",
+        true,
+        compact,
+        None,
+    ));
+    let x = x - menu_width(&menu);
+    popup(
+        &menu,
+        window,
+        Some(Position::Logical(LogicalPosition::new(x, y))),
+    );
+}
+
+/// Right edge anchor: the menu grows to the left of `x`.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // `sizeToFit` is the only way to measure a hidden NSMenu.
+fn menu_width(menu: &Menu) -> f64 {
+    unsafe {
+        let ptr = menu.ns_menu().cast::<objc2_app_kit::NSMenu>();
+        if ptr.is_null() {
+            return 120.0;
+        }
+        let ns_menu = &*ptr;
+        // The menu has never been displayed, so let AppKit lay it out first.
+        ns_menu.sizeToFit();
+        let width = ns_menu.size().width;
+        if width > 1.0 {
+            width
+        } else {
+            120.0
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn menu_width(_menu: &Menu) -> f64 {
+    140.0
+}
+
+fn popup(menu: &Menu, window: Option<&Window>, position: Option<Position>) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(window) = window else {
+            return;
+        };
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        if let RawWindowHandle::AppKit(handle) = handle.as_raw() {
+            unsafe {
+                menu.show_context_menu_for_nsview(handle.ns_view.as_ptr(), position);
+            }
+        }
     }
 
-    let app = NSApplication::sharedApplication(mtm);
-    let Some(window) = app.keyWindow() else {
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(window) = window else {
+            return;
+        };
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+            unsafe {
+                menu.show_context_menu_for_hwnd(handle.hwnd.get() as isize, position);
+            }
+        }
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        // GTK takes care of positioning the menu itself; a tiny hidden popup
+        // window only gives the menu a widget to belong to.
+        let _ = (window, position);
+        show_gtk(menu);
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        let _ = (menu, window, position);
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+fn show_gtk(menu: &Menu) {
+    use gtk::prelude::*;
+
+    if gtk::init().is_err() {
         return;
-    };
-    let Some(view): Option<Retained<NSView>> = window.contentView() else {
-        return;
-    };
-    let screen_point = NSEvent::mouseLocation();
-    let window_point = window.convertPointFromScreen(screen_point);
-    let local = view.convertPoint_fromView(window_point, None);
-    menu.popUpMenuPositioningItem_atLocation_inView(None, local, Some(&view));
+    }
+    let window = gtk::Window::new(gtk::WindowType::Popup);
+    window.set_decorated(false);
+    window.set_default_size(1, 1);
+    window.set_opacity(0.0);
+    window.move_(-10000, -10000);
+    window.show_all();
+    menu.show_context_menu_for_gtk_window(&window, None);
+    window.close();
 }
