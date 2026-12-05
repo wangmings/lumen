@@ -2030,14 +2030,28 @@ impl Lumen {
                     order.push(pos);
                 }
             }
+            let tab_dim = [
+                icon_color[0] * 0.55,
+                icon_color[1] * 0.55,
+                icon_color[2] * 0.55,
+                icon_color[3],
+            ];
             for idx in order {
                 let (icon, label, pill, icon_w, id) = &items[idx];
-                if self.right_hover == *id || self.right_selected == *id {
+                let active = self.right_selected == *id;
+                let hovered = self.right_hover == *id;
+                if hovered || active {
                     rects.push(round(*pill, self.theme.sidebar_item_hover, 7.0 * s));
                 }
+                // Inactive tabs sit in the muted colour, like the reference.
+                let fg = if active || hovered {
+                    icon_color
+                } else {
+                    tab_dim
+                };
                 let box_h = 20.0 * s;
                 let icon_rect = [pill[0] + 5.0 * s, pill[1] + 0.5 * s, *icon_w, box_h];
-                self.push_icon(&mut texts, *icon, icon_rect, (13.5 * s).round(), icon_color);
+                self.push_icon(&mut texts, *icon, icon_rect, (13.5 * s).round(), fg);
                 let text_x = icon_rect[0] + *icon_w + 6.0 * s;
                 let base = icon_rect[1]
                     + (box_h + self.font.ui_ascent_at(label_px)
@@ -2051,7 +2065,7 @@ impl Lumen {
                     text_x.round(),
                     base.round(),
                     label_px,
-                    icon_color,
+                    fg,
                 );
             }
             let xr = self.header_right_x(&layout);
