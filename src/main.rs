@@ -58,11 +58,10 @@ const TAB_CLOSE_RIGHT: f32 = 12.0;
 pub enum Msg {
     Data(u64, Vec<u8>),
     Exited(u64),
-    MenuAction(MenuAction),
+    MenuCommand(menu::Command),
     FindResults(u64, Vec<FileEntry>),
     VaultResults(Vec<VaultRow>),
     Agents(HashMap<u64, AgentIcon>),
-    VaultView(bool),
 }
 
 /// Lucide glyphs embedded from `assets/fonts/lucide.ttf`.
@@ -193,6 +192,20 @@ struct WorkspaceCard {
     title: String,
     project: String,
     branch: String,
+    /// User-given name; falls back to the live terminal/cwd title when unset.
+    custom_title: Option<String>,
+    /// Palette index from [`menu::WORKSPACE_COLORS`].
+    color: Option<usize>,
+}
+
+struct RenameState {
+    index: usize,
+    text: String,
+    /// Caret position in characters.
+    cursor: usize,
+    preedit: String,
+    /// Input field rect from the last frame, in physical pixels.
+    field: [f32; 4],
 }
 
 #[derive(Clone)]
@@ -753,6 +766,8 @@ struct Lumen {
     vault_menu_pending: bool,
     /// In-window menu used on platforms without a native one.
     popup: Option<popup_menu::PopupMenu>,
+    /// Inline workspace rename.
+    rename: Option<RenameState>,
     sidebar_collapsed: bool,
     right_collapsed: bool,
     /// Whether the window currently occupies less than the full screen; used
@@ -808,6 +823,8 @@ impl Lumen {
                 title: "Terminal".into(),
                 project: "~".into(),
                 branch: "main".into(),
+                custom_title: None,
+                color: None,
             }],
             workspaces: vec![WorkspaceState::default()],
             workspace_selected: 0,
@@ -879,6 +896,7 @@ impl Lumen {
             right_tab_anim: HashMap::new(),
             vault_menu_pending: false,
             popup: None,
+            rename: None,
             sidebar_collapsed: false,
             right_collapsed: false,
             was_fullscreen: false,
@@ -1671,13 +1689,21 @@ impl Lumen {
         }
     }
 
-    fn handle_popup_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+    fn handle_popup_key(&mut self, el: &ActiveEventLoop, event: &winit::event::KeyEvent) -> bool {
         if self.popup.is_none() {
             return false;
         }
         match event.logical_key {
             Key::Named(NamedKey::Escape) => {
-                self.popup = None;
+                let popped = self.popup.as_mut().is_some_and(|popup| popup.pop_level());
+                if !popped {
+                    self.popup = None;
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(popup) = self.popup.as_mut() {
+                    popup.pop_level();
+                }
             }
             Key::Named(NamedKey::ArrowDown) => {
                 if let Some(popup) = self.popup.as_mut() {
@@ -1689,14 +1715,27 @@ impl Lumen {
                     popup.step(false);
                 }
             }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(popup) = self.popup.as_mut() {
+                    popup.open_hover_submenu();
+                }
+            }
             Key::Named(NamedKey::Enter | NamedKey::Space) => {
-                if let Some(command) = self
+                let submenu = self
+                    .popup
+                    .as_ref()
+                    .is_some_and(|popup| popup.hover_is_submenu());
+                if submenu {
+                    if let Some(popup) = self.popup.as_mut() {
+                        popup.open_hover_submenu();
+                    }
+                } else if let Some(command) = self
                     .popup
                     .as_ref()
                     .and_then(|popup| popup.command_of_hover())
                 {
                     self.popup = None;
-                    self.run_menu_command(command);
+                    self.run_menu_command(el, command);
                     return true;
                 }
             }
@@ -1709,6 +1748,9 @@ impl Lumen {
     }
 
     fn handle_key(&mut self, el: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        if self.handle_rename_key(event) {
+            return;
+        }
         if self.find_panel.focused {
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => {
@@ -2187,13 +2229,15 @@ impl Lumen {
 
             let card_count = self.workspace_cards.len();
             for i in first.min(card_count)..card_count {
-                let (kind, mut title_text, mut project_text, mut branch_text) = {
+                let (kind, mut title_text, mut project_text, mut branch_text, custom_title, color) = {
                     let card = &self.workspace_cards[i];
                     (
                         card.kind,
                         card.title.clone(),
                         card.project.clone(),
                         card.branch.clone(),
+                        card.custom_title.clone(),
+                        card.color,
                     )
                 };
                 // Each card shows its own workspace's active shell: cwd and
@@ -2211,6 +2255,9 @@ impl Lumen {
                             title_text = title;
                         }
                     }
+                }
+                if let Some(custom) = custom_title {
+                    title_text = custom;
                 }
                 if y >= layout.h {
                     break;
@@ -2238,6 +2285,20 @@ impl Lumen {
                         params: [radius, 1.0 * s, 0.0, 0.0],
                         border_color: self.theme.tabbar_line,
                     });
+                }
+
+                if let Some(color) = color {
+                    let dark = self.theme.window_bg[0] <= 0.5;
+                    if let Some(rgb) = menu::workspace_color(color, dark) {
+                        let bar_h = (draw_h - 24.0 * s).max(0.0);
+                        if bar_h > 2.0 * s {
+                            rects.push(round(
+                                [margin + 4.0 * s, draw_y + 12.0 * s, 3.0 * s, bar_h],
+                                rgb,
+                                1.5 * s,
+                            ));
+                        }
+                    }
                 }
 
                 // Agent avatar.
@@ -2292,17 +2353,120 @@ impl Lumen {
                 } else {
                     margin + card_w - 12.0 * s
                 };
-                let title = self.fit_label(&title_text, title_px, title_right - text_x);
-                push_text(
-                    &mut self.font,
-                    &mut texts,
-                    0,
-                    &title,
-                    text_x.round(),
-                    title_base.round(),
-                    title_px,
-                    text,
-                );
+                if self.rename.as_ref().is_some_and(|rename| rename.index == i) {
+                    let (edit_text, cursor, preedit) = self
+                        .rename
+                        .as_ref()
+                        .map(|rename| (rename.text.clone(), rename.cursor, rename.preedit.clone()))
+                        .unwrap();
+                    let field_x = text_x;
+                    let field_y = y + 4.0 * s;
+                    let field_w = (title_right - field_x).max(10.0);
+                    let field_h = 24.0 * s;
+                    rects.push(round(
+                        [field_x, field_y, field_w, field_h],
+                        self.theme.panel_input_bg,
+                        6.0 * s,
+                    ));
+                    let text_pad = 6.0 * s;
+                    let edit_ascent = self.font.ui_ascent_at(title_px);
+                    let edit_descent = self.font.ui_descent_at(title_px);
+                    let base = field_y + (field_h + edit_ascent - edit_descent) * 0.5;
+                    let byte = char_to_byte(&edit_text, cursor);
+                    let before = &edit_text[..byte];
+                    let after = &edit_text[byte..];
+                    let start = texts.len();
+                    let mut gx = field_x + text_pad;
+                    push_text(
+                        &mut self.font,
+                        &mut texts,
+                        0,
+                        before,
+                        gx.round(),
+                        base.round(),
+                        title_px,
+                        text,
+                    );
+                    gx += self.font.text_width(before, title_px);
+                    if !preedit.is_empty() {
+                        push_text(
+                            &mut self.font,
+                            &mut texts,
+                            0,
+                            &preedit,
+                            gx.round(),
+                            base.round(),
+                            title_px,
+                            text_dim,
+                        );
+                        gx += self.font.text_width(&preedit, title_px);
+                    }
+                    let caret_x = gx;
+                    push_text(
+                        &mut self.font,
+                        &mut texts,
+                        0,
+                        after,
+                        gx.round(),
+                        base.round(),
+                        title_px,
+                        text,
+                    );
+                    clip_texts_rect(
+                        &mut texts,
+                        start,
+                        field_x + 4.0 * s,
+                        field_y,
+                        field_x + field_w - 4.0 * s,
+                        field_y + field_h,
+                    );
+                    if self.cursor_on {
+                        rects.push(RectInstance {
+                            rect: [
+                                caret_x.round(),
+                                (field_y + 5.0 * s).round(),
+                                1.5 * s,
+                                (field_h - 10.0 * s).max(1.0),
+                            ],
+                            color: self.theme.cursor,
+                            params: [0.0; 4],
+                            border_color: [0.0; 4],
+                        });
+                    }
+                    if let Some(rename) = self.rename.as_mut() {
+                        rename.field = [field_x, field_y, field_w, field_h];
+                    }
+                    let area = (
+                        field_x.round().max(0.0) as u16,
+                        field_y.round().max(0.0) as u16,
+                        field_w.max(1.0) as u16,
+                        field_h.max(1.0) as u16,
+                    );
+                    if self.ime_area != Some(area) {
+                        self.ime_area = Some(area);
+                        if let Some(w) = &self.window {
+                            w.set_ime_cursor_area(
+                                PhysicalPosition::new(
+                                    field_x.max(0.0) as f64,
+                                    field_y.max(0.0) as f64,
+                                ),
+                                PhysicalSize::new(field_w.max(1.0) as f64, field_h.max(1.0) as f64),
+                            );
+                        }
+                    }
+                } else {
+                    let title = self.fit_label(&title_text, title_px, title_right - text_x);
+                    push_text(
+                        &mut self.font,
+                        &mut texts,
+                        0,
+                        &title,
+                        text_x.round(),
+                        title_base.round(),
+                        title_px,
+                        text,
+                    );
+                }
                 let project_base = y + 31.0 * s + self.font.ui_ascent_at(project_px);
                 let project_x = tx;
                 let project = self.fit_label(
@@ -2844,7 +3008,7 @@ impl Lumen {
 
         // Keep the IME candidate window anchored to the terminal cursor and
         // draw the composition text inline while it is being composed.
-        if let Some((col, row, _, _)) = cursor_cell {
+        if let Some((col, row, _, _)) = cursor_cell.filter(|_| self.rename.is_none()) {
             let area = (
                 col,
                 row,
@@ -3002,7 +3166,7 @@ impl Lumen {
         }
     }
 
-    fn run_menu_command(&mut self, command: menu::Command) {
+    fn run_menu_command(&mut self, el: &ActiveEventLoop, command: menu::Command) {
         match command {
             menu::Command::Terminal(action) => self.run_menu_action(action),
             menu::Command::View(compact) => {
@@ -3011,6 +3175,12 @@ impl Lumen {
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
+            }
+            menu::Command::RenameWorkspace(index) => self.start_rename(index),
+            menu::Command::CloseWorkspace(index) => self.close_workspace(index, el),
+            menu::Command::NewWorkspace => self.add_workspace_card(el),
+            menu::Command::SetWorkspaceColor(index, color) => {
+                self.set_workspace_color(index, color)
             }
         }
     }
@@ -4517,6 +4687,178 @@ impl Lumen {
     }
 
     /// Take a suspended workspace's tree back into the live slots.
+    fn set_workspace_color(&mut self, index: usize, color: Option<usize>) {
+        if let Some(card) = self.workspace_cards.get_mut(index) {
+            card.color = color;
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// The title currently shown on a card, used as the rename seed.
+    fn workspace_card_edit_title(&self, index: usize) -> String {
+        let Some(card) = self.workspace_cards.get(index) else {
+            return String::new();
+        };
+        if let Some(custom) = &card.custom_title {
+            return custom.clone();
+        }
+        let mut title = card.title.clone();
+        if let Some(cwd) = self.workspace_cwd_at(index) {
+            title = workspace_title(&cwd);
+        }
+        if self.workspace_active_agent(index).is_some() {
+            if let Some(active) = self.workspace_active_tab_title(index) {
+                if !active.is_empty() {
+                    title = active;
+                }
+            }
+        }
+        title
+    }
+
+    fn start_rename(&mut self, index: usize) {
+        if index >= self.workspace_cards.len() {
+            return;
+        }
+        let text = self.workspace_card_edit_title(index);
+        let cursor = text.chars().count();
+        self.rename = Some(RenameState {
+            index,
+            text,
+            cursor,
+            preedit: String::new(),
+            field: [0.0; 4],
+        });
+        self.find_panel.focused = false;
+        self.vault_panel.focused = false;
+        self.preedit.clear();
+        self.find_panel.preedit.clear();
+        self.vault_panel.preedit.clear();
+        self.selection = None;
+        self.cursor_on = true;
+        self.blink_at = Instant::now() + Duration::from_millis(530);
+        self.ime_area = None;
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(rename) = self.rename.take() else {
+            return;
+        };
+        let text = rename.text.trim().to_string();
+        if let Some(card) = self.workspace_cards.get_mut(rename.index) {
+            card.custom_title = if text.is_empty() { None } else { Some(text) };
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn rename_insert(&mut self, text: &str) {
+        if let Some(rename) = &mut self.rename {
+            let mut chars: Vec<char> = rename.text.chars().collect();
+            let at = rename.cursor.min(chars.len());
+            chars.splice(at..at, text.chars());
+            rename.cursor = at + text.chars().count();
+            rename.text = chars.into_iter().collect();
+        }
+    }
+
+    fn rename_delete(&mut self, before: bool) {
+        if let Some(rename) = &mut self.rename {
+            let mut chars: Vec<char> = rename.text.chars().collect();
+            if before {
+                if rename.cursor > 0 {
+                    rename.cursor -= 1;
+                    chars.remove(rename.cursor);
+                }
+            } else if rename.cursor < chars.len() {
+                chars.remove(rename.cursor);
+            }
+            rename.text = chars.into_iter().collect();
+        }
+    }
+
+    fn handle_rename_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        if self.rename.is_none() {
+            return false;
+        }
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.rename = None;
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.commit_rename();
+                return true;
+            }
+            Key::Named(NamedKey::Backspace) => self.rename_delete(true),
+            Key::Named(NamedKey::Delete) => self.rename_delete(false),
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(rename) = &mut self.rename {
+                    rename.cursor = rename.cursor.saturating_sub(1);
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(rename) = &mut self.rename {
+                    rename.cursor = (rename.cursor + 1).min(rename.text.chars().count());
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(rename) = &mut self.rename {
+                    rename.cursor = 0;
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(rename) = &mut self.rename {
+                    rename.cursor = rename.text.chars().count();
+                }
+            }
+            _ => {
+                if !self.mods.super_key() && !self.mods.control_key() {
+                    if let Some(text) = &event.text {
+                        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                        if !filtered.is_empty() {
+                            self.rename_insert(&filtered);
+                        }
+                    }
+                }
+            }
+        }
+        self.cursor_on = true;
+        self.blink_at = Instant::now() + Duration::from_millis(530);
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+        true
+    }
+
+    fn workspace_card_at(&self, layout: &Layout, mx: f32, my: f32) -> Option<usize> {
+        if layout.left_w <= 0.0 || mx >= layout.left_w || my < layout.breadcrumb_h {
+            return None;
+        }
+        let s = layout.s;
+        let card_h = WORKSPACE_CARD_H * s;
+        let gap = WORKSPACE_GAP * s;
+        let margin = 8.0 * s;
+        if mx < margin || mx > layout.left_w - margin {
+            return None;
+        }
+        let top = layout.breadcrumb_h + 8.0 * s;
+        let slot = card_h + gap;
+        let scroll = self.workspace_scroll_offset(layout);
+        let index = ((my - top + scroll) / slot).floor();
+        if index < 0.0 {
+            return None;
+        }
+        let index = index as usize;
+        let y = top + index as f32 * slot - scroll;
+        (my <= y + card_h && index < self.workspace_cards.len()).then_some(index)
+    }
+
     fn restore_workspace(&mut self, idx: usize) -> bool {
         let restored = self.workspaces.get_mut(idx).and_then(|ws| {
             ws.root
@@ -4540,12 +4882,15 @@ impl Lumen {
     }
 
     fn add_workspace_card(&mut self, el: &ActiveEventLoop) {
+        self.rename = None;
         self.park_active_workspace();
         self.workspace_cards.push(WorkspaceCard {
             kind: AgentKind::Terminal,
             title: "Terminal".into(),
             project: "~".into(),
             branch: "main".into(),
+            custom_title: None,
+            color: None,
         });
         self.workspaces.push(WorkspaceState::default());
         self.workspace_selected = self.workspace_cards.len() - 1;
@@ -4563,6 +4908,7 @@ impl Lumen {
     }
 
     fn select_workspace(&mut self, idx: usize, el: &ActiveEventLoop) {
+        self.rename = None;
         if idx == self.workspace_selected || idx >= self.workspaces.len() {
             return;
         }
@@ -4590,6 +4936,7 @@ impl Lumen {
     }
 
     fn close_workspace(&mut self, idx: usize, el: &ActiveEventLoop) {
+        self.rename = None;
         if idx >= self.workspaces.len() {
             return;
         }
@@ -4606,6 +4953,8 @@ impl Lumen {
                 title: "Terminal".into(),
                 project: "~".into(),
                 branch: "main".into(),
+                custom_title: None,
+                color: None,
             });
             self.workspaces.push(WorkspaceState::default());
             self.workspace_selected = 0;
@@ -5128,6 +5477,19 @@ impl Lumen {
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
 
+        if self.rename.is_some() {
+            self.commit_rename();
+        }
+        if let Some(index) = self.workspace_card_at(&layout, mx, my) {
+            let color = self.workspace_cards.get(index).and_then(|card| card.color);
+            let dark = self.theme.window_bg[0] <= 0.5;
+            #[cfg(target_os = "macos")]
+            native_menu::show_workspace(self.window.as_deref(), index, color, dark);
+            #[cfg(not(target_os = "macos"))]
+            self.open_popup(menu::workspace(index, color), [mx, my], false);
+            return;
+        }
+
         // The context menu belongs to the terminal content only: panes all
         // live in the center column, so the tab row and the sidebars are
         // excluded here.
@@ -5178,20 +5540,31 @@ impl Lumen {
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
         if self.popup.is_some() {
-            let inside = self
-                .popup
-                .as_ref()
-                .is_some_and(|popup| popup.contains(mx, my));
-            if inside {
+            let hit = self.popup.as_ref().and_then(|popup| popup.hit(mx, my));
+            if let Some((level, Some(row))) = hit {
                 if let Some(command) = self
                     .popup
                     .as_ref()
-                    .and_then(|popup| popup.hit(mx, my))
-                    .and_then(|index| self.popup.as_ref().and_then(|p| p.command_at(index)))
+                    .and_then(|popup| popup.command_at(level, row))
                 {
                     self.popup = None;
-                    self.run_menu_command(command);
+                    self.run_menu_command(el, command);
+                } else if self
+                    .popup
+                    .as_mut()
+                    .is_some_and(|popup| popup.open_submenu(level, row))
+                {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                 }
+                return;
+            }
+            if self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.contains(mx, my))
+            {
                 return;
             }
             self.popup = None;
@@ -5199,6 +5572,13 @@ impl Lumen {
                 w.request_redraw();
             }
             return;
+        }
+        // A click outside the rename field commits it and then acts normally.
+        if let Some(field) = self.rename.as_ref().map(|rename| rename.field) {
+            if rect_contains(field, mx, my) {
+                return;
+            }
+            self.commit_rename();
         }
         self.find_panel.focused = false;
         self.vault_panel.focused = false;
@@ -5980,6 +6360,9 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::Focused(f) => {
                 self.focused = f;
                 self.popup = None;
+                if !f && self.rename.is_some() {
+                    self.commit_rename();
+                }
                 self.press_cell = None;
                 self.scroll_drag = None;
                 self.workspace_scroll_drag = None;
@@ -6214,14 +6597,26 @@ impl ApplicationHandler<Msg> for Lumen {
                 self.on_wheel(delta);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed && !self.handle_popup_key(&event) {
+                if event.state == ElementState::Pressed
+                    && !self.handle_popup_key(event_loop, &event)
+                {
                     self.handle_key(event_loop, &event);
                 }
             }
             WindowEvent::Ime(ime) => match ime {
                 Ime::Commit(text) => {
                     if !text.is_empty() {
-                        if self.find_panel.focused {
+                        if self.rename.is_some() {
+                            self.rename_insert(&text);
+                            if let Some(rename) = &mut self.rename {
+                                rename.preedit.clear();
+                            }
+                            self.cursor_on = true;
+                            self.blink_at = Instant::now() + Duration::from_millis(530);
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        } else if self.find_panel.focused {
                             self.find_panel.query.push_str(&text);
                             self.find_panel.preedit.clear();
                             self.start_find();
@@ -6249,7 +6644,18 @@ impl ApplicationHandler<Msg> for Lumen {
                     }
                 }
                 Ime::Preedit(text, _) => {
-                    if self.vault_panel.focused {
+                    if self.rename.is_some() {
+                        if let Some(rename) = &mut self.rename {
+                            if rename.preedit != text {
+                                rename.preedit = text;
+                                self.cursor_on = true;
+                                self.blink_at = Instant::now() + Duration::from_millis(530);
+                                if let Some(w) = &self.window {
+                                    w.request_redraw();
+                                }
+                            }
+                        }
+                    } else if self.vault_panel.focused {
                         if self.vault_panel.preedit != text {
                             self.vault_panel.preedit = text;
                             self.cursor_on = true;
@@ -6274,10 +6680,15 @@ impl ApplicationHandler<Msg> for Lumen {
                     }
                 }
                 Ime::Disabled
-                    if !self.preedit.is_empty() || !self.find_panel.preedit.is_empty() =>
+                    if !self.preedit.is_empty()
+                        || !self.find_panel.preedit.is_empty()
+                        || self.rename.as_ref().is_some_and(|r| !r.preedit.is_empty()) =>
                 {
                     self.preedit.clear();
                     self.find_panel.preedit.clear();
+                    if let Some(rename) = &mut self.rename {
+                        rename.preedit.clear();
+                    }
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -6313,10 +6724,7 @@ impl ApplicationHandler<Msg> for Lumen {
                     self.pty_redraw_cap = Some(now + Duration::from_millis(250));
                 }
             }
-            Msg::MenuAction(action) => self.run_menu_action(action),
-            Msg::VaultView(compact) => {
-                self.run_menu_command(menu::Command::View(compact));
-            }
+            Msg::MenuCommand(command) => self.run_menu_command(event_loop, command),
             Msg::FindResults(generation, results) => {
                 if generation == self.find_panel.generation {
                     self.find_panel.results = results;
@@ -6480,6 +6888,17 @@ impl ApplicationHandler<Msg> for Lumen {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
+}
+
+fn rect_contains(rect: [f32; 4], x: f32, y: f32) -> bool {
+    x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+}
+
+fn char_to_byte(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
 }
 
 fn workspace_close_rect(margin: f32, card_w: f32, y: f32, s: f32) -> [f32; 4] {
