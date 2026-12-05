@@ -114,7 +114,7 @@ impl Icon {
             Icon::Sun => '\u{e178}',
             Icon::Hexagon => '\u{e0f3}',
             Icon::GitBranch => '\u{e0e2}',
-            Icon::Calendar => '\u{e063}',
+            Icon::Calendar => '\u{e2b9}',
             Icon::Users => '\u{e1a4}',
             Icon::Clock => '\u{e087}',
             Icon::ChevronDown => '\u{e06d}',
@@ -257,6 +257,7 @@ struct VaultPanel {
     hover: Option<usize>,
     loading: bool,
     mode: VaultMode,
+    mode_hover: Option<VaultMode>,
     query: String,
     preedit: String,
     focused: bool,
@@ -853,6 +854,7 @@ impl Lumen {
                 hover: None,
                 loading: false,
                 mode: VaultMode::Recent,
+                mode_hover: None,
                 query: String::new(),
                 preedit: String::new(),
                 focused: false,
@@ -2036,12 +2038,19 @@ impl Lumen {
                 icon_color[2] * 0.55,
                 icon_color[3],
             ];
+            let tab_hover_fill = if self.theme.window_bg[0] > 0.5 {
+                [0.0, 0.0, 0.0, 0.08]
+            } else {
+                [1.0, 1.0, 1.0, 0.08]
+            };
             for idx in order {
                 let (icon, label, pill, icon_w, id) = &items[idx];
                 let active = self.right_selected == *id;
                 let hovered = self.right_hover == *id;
-                if hovered || active {
+                if active {
                     rects.push(round(*pill, self.theme.sidebar_item_hover, 7.0 * s));
+                } else if hovered {
+                    rects.push(round(*pill, tab_hover_fill, 7.0 * s));
                 }
                 // Inactive tabs sit in the muted colour, like the reference.
                 let fg = if active || hovered {
@@ -3202,47 +3211,36 @@ impl Lumen {
             2 => {
                 // Sessions: recent / folder / agent grouped browser.
                 let seg_y = layout.breadcrumb_h + 8.0 * s;
-                let seg_h = 27.0 * s;
-                let seg_gap = 3.0 * s;
-                let seg_w = (inner_w - seg_gap * 2.0) / 3.0;
-                rects.push(round(
-                    [inner_x, seg_y, inner_w, seg_h],
-                    self.theme.panel_input_bg,
-                    7.0 * s,
-                ));
-                let modes = [
-                    (VaultMode::Recent, Icon::Clock, "最近"),
-                    (VaultMode::Folder, Icon::FolderClosed, "文件夹"),
-                    (VaultMode::Agent, Icon::Users, "代理"),
-                ];
+                let seg_h = 24.0 * s;
                 let seg_px = (12.5 * s).round();
-                // Same label size as the panel's top tabs.
                 let seg_label_px = (12.0 * s).round();
-                for (i, (mode, icon, label)) in modes.iter().enumerate() {
-                    let bx = inner_x + i as f32 * (seg_w + seg_gap);
-                    let selected = self.vault_panel.mode == *mode;
+                let hover_fill = if self.theme.window_bg[0] > 0.5 {
+                    [0.0, 0.0, 0.0, 0.08]
+                } else {
+                    [1.0, 1.0, 1.0, 0.08]
+                };
+                for (mode, icon, label, pill) in self.vault_mode_pills(layout) {
+                    let selected = self.vault_panel.mode == mode;
+                    let hovered = self.vault_panel.mode_hover == Some(mode);
                     if selected {
-                        rects.push(round(
-                            [
-                                bx + seg_gap * 0.5,
-                                seg_y + 3.0 * s,
-                                seg_w - seg_gap,
-                                seg_h - 6.0 * s,
-                            ],
-                            self.theme.sidebar_item_hover,
-                            5.5 * s,
-                        ));
+                        rects.push(round(pill, self.theme.sidebar_item_hover, 7.0 * s));
+                    } else if hovered {
+                        rects.push(round(pill, hover_fill, 7.0 * s));
                     }
-                    let fg = if selected { self.theme.tab_text } else { dim };
+                    let fg = if selected || hovered {
+                        self.theme.tab_text
+                    } else {
+                        dim
+                    };
                     self.push_icon(
                         texts,
-                        *icon,
-                        [bx + 8.0 * s, seg_y, 14.0 * s, seg_h],
+                        icon,
+                        [pill[0] + 8.0 * s, pill[1], 14.0 * s, pill[3]],
                         seg_px,
                         fg,
                     );
-                    let base = seg_y
-                        + (seg_h + self.font.ui_ascent_at(seg_label_px)
+                    let base = pill[1]
+                        + (pill[3] + self.font.ui_ascent_at(seg_label_px)
                             - self.font.ui_descent_at(seg_label_px))
                             * 0.5;
                     push_text(
@@ -3250,7 +3248,7 @@ impl Lumen {
                         texts,
                         0,
                         label,
-                        (bx + 26.0 * s).round(),
+                        (pill[0] + 26.0 * s).round(),
                         base.round(),
                         seg_label_px,
                         fg,
@@ -3259,7 +3257,7 @@ impl Lumen {
 
                 // Search field.
                 let search_y = seg_y + seg_h + 6.0 * s;
-                let search_h = 28.0 * s;
+                let search_h = 26.0 * s;
                 rects.push(round(
                     [inner_x, search_y, inner_w, search_h],
                     self.theme.panel_input_bg,
@@ -3648,6 +3646,29 @@ impl Lumen {
                 if mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3] {
                     right_hover = *id;
                 }
+            }
+        }
+        if self.right_selected == 2 {
+            let mut mode_hover = None;
+            for (mode, _, _, pill) in self.vault_mode_pills(&layout) {
+                if mx >= pill[0]
+                    && mx <= pill[0] + pill[2]
+                    && my >= pill[1]
+                    && my <= pill[1] + pill[3]
+                {
+                    mode_hover = Some(mode);
+                }
+            }
+            if mode_hover != self.vault_panel.mode_hover {
+                self.vault_panel.mode_hover = mode_hover;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+        } else if self.vault_panel.mode_hover.is_some() {
+            self.vault_panel.mode_hover = None;
+            if let Some(w) = &self.window {
+                w.request_redraw();
             }
         }
 
@@ -4615,6 +4636,33 @@ impl Lumen {
         };
     }
 
+    /// Content-sized rects for the three grouping pills; they keep their own
+    /// width when the right panel is resized (like the top tab bar).
+    fn vault_mode_pills(
+        &mut self,
+        layout: &Layout,
+    ) -> Vec<(VaultMode, Icon, &'static str, [f32; 4])> {
+        let s = layout.s;
+        let inner_x = layout.center_x + layout.center_w + RIGHT_PAD * s;
+        let seg_y = layout.breadcrumb_h + 8.0 * s;
+        let seg_h = 24.0 * s;
+        let label_px = (12.0 * s).round();
+        let modes = [
+            (VaultMode::Recent, Icon::Clock, "最近"),
+            (VaultMode::Folder, Icon::FolderClosed, "文件夹"),
+            (VaultMode::Agent, Icon::Users, "代理"),
+        ];
+        let mut x = inner_x;
+        let mut out = Vec::with_capacity(3);
+        for (mode, icon, label) in modes {
+            let tw = self.font.text_width(label, label_px);
+            let w = 26.0 * s + tw + 10.0 * s;
+            out.push((mode, icon, label, [x, seg_y, w, seg_h]));
+            x += w + 4.0 * s;
+        }
+        out
+    }
+
     fn vault_items(&self) -> Vec<VaultItem> {
         let panel = &self.vault_panel;
         let query = panel.query.trim().to_lowercase();
@@ -4733,25 +4781,24 @@ impl Lumen {
         let inner_x = right_x + RIGHT_PAD * s;
         let inner_w = (layout.right_w - 2.0 * RIGHT_PAD * s).max(1.0);
         let seg_y = layout.breadcrumb_h + 8.0 * s;
-        let seg_h = 27.0 * s;
+        let seg_h = 24.0 * s;
         if my >= seg_y && my <= seg_y + seg_h {
-            let rel = ((mx - inner_x) / inner_w).clamp(0.0, 0.999);
-            let mode = match (rel * 3.0) as usize {
-                0 => VaultMode::Recent,
-                1 => VaultMode::Folder,
-                _ => VaultMode::Agent,
-            };
-            if self.vault_panel.mode != mode {
-                self.vault_panel.mode = mode;
-                self.vault_panel.scroll = 0.0;
-                if let Some(w) = &self.window {
-                    w.request_redraw();
+            for (mode, _, _, pill) in self.vault_mode_pills(layout) {
+                if mx >= pill[0] && mx <= pill[0] + pill[2] {
+                    if self.vault_panel.mode != mode {
+                        self.vault_panel.mode = mode;
+                        self.vault_panel.scroll = 0.0;
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    return;
                 }
             }
             return;
         }
         let search_y = seg_y + seg_h + 6.0 * s;
-        let search_h = 28.0 * s;
+        let search_h = 26.0 * s;
         if my >= search_y && my <= search_y + search_h {
             if !self.vault_panel.query.is_empty() && mx >= inner_x + inner_w - 28.0 * s {
                 self.vault_panel.query.clear();
