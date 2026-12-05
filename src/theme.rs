@@ -36,6 +36,8 @@ pub struct Theme {
     /// through, or its hairline border looks soft).
     pub menu_bg: Rgba,
     pub menu_border: Rgba,
+    /// Session history popover surface.
+    pub history_bg: Rgba,
     pub folder_icon: Rgba,
     pub palette: [Rgba; 16],
 }
@@ -61,6 +63,7 @@ impl Default for Theme {
             panel_input_bg: srgb(0x26272b, 1.0),
             menu_bg: srgb(0x2c2c2e, 1.0),
             menu_border: srgb(0xffffff, 0.12),
+            history_bg: srgb(0x191a1d, 1.0),
             folder_icon: srgb(0x3aa0f5, 1.0),
             palette: [
                 srgb(0x1b1b1f, 1.0), // black
@@ -106,6 +109,7 @@ impl Theme {
             panel_input_bg: srgb(0xe8e6e1, 1.0),
             menu_bg: srgb(0xf5f4f1, 1.0),
             menu_border: srgb(0x000000, 0.12),
+            history_bg: srgb(0xf7f6f3, 1.0),
             folder_icon: srgb(0x2f7fdd, 1.0),
             palette: [
                 srgb(0x24242a, 1.0), // black

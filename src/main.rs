@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod font;
+mod history;
 mod input;
 mod menu;
 #[cfg(target_os = "macos")]
@@ -11,6 +12,7 @@ mod render;
 mod session;
 mod terminal;
 mod theme;
+mod transcript;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,6 +64,7 @@ pub enum Msg {
     FindResults(u64, Vec<FileEntry>),
     VaultResults(Vec<VaultRow>),
     Agents(HashMap<u64, AgentIcon>),
+    TranscriptLoaded(u64, transcript::LoadState),
 }
 
 /// Lucide glyphs embedded from `assets/fonts/lucide.ttf`.
@@ -224,6 +227,8 @@ pub struct VaultRow {
     pub branch: String,
     pub session: String,
     pub modified: u64,
+    /// JSONL transcript for Claude/Codex; `None` for SQLite-backed agents.
+    pub path: Option<PathBuf>,
 }
 
 struct FilesPanel {
@@ -766,6 +771,9 @@ struct Lumen {
     vault_menu_pending: bool,
     /// In-window menu used on platforms without a native one.
     popup: Option<popup_menu::PopupMenu>,
+    /// Session history popover.
+    history: Option<history::Panel>,
+    next_history_request: u64,
     /// Inline workspace rename.
     rename: Option<RenameState>,
     sidebar_collapsed: bool,
@@ -890,12 +898,14 @@ impl Lumen {
             sidebar_hover: usize::MAX,
             icon_hover: None,
             right_hover: usize::MAX,
-            right_selected: 1,
+            right_selected: 2,
             right_order: vec![0, 1, 2, 3],
             right_tab_drag: None,
             right_tab_anim: HashMap::new(),
             vault_menu_pending: false,
             popup: None,
+            history: None,
+            next_history_request: 0,
             rename: None,
             sidebar_collapsed: false,
             right_collapsed: false,
@@ -1748,6 +1758,17 @@ impl Lumen {
     }
 
     fn handle_key(&mut self, el: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        if self.history.is_some() {
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                self.history = None;
+            } else if let Some(panel) = self.history.as_mut() {
+                panel.key(&event.logical_key);
+            }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
         if self.handle_rename_key(event) {
             return;
         }
@@ -2018,6 +2039,7 @@ impl Lumen {
         let mut texts: Vec<TextInstance> = Vec::with_capacity(512);
         let mut color_texts: Vec<TextInstance> = Vec::new();
         let mut over_rects: Vec<RectInstance> = Vec::new();
+        let mut over_color_texts: Vec<TextInstance> = Vec::new();
         let mut over_texts: Vec<TextInstance> = Vec::new();
         let mut line_rects: Vec<[f32; 4]> = Vec::new();
 
@@ -3117,6 +3139,12 @@ impl Lumen {
             &mut over_rects,
             &mut over_texts,
         );
+        self.draw_history(
+            &layout,
+            &mut over_rects,
+            &mut over_color_texts,
+            &mut over_texts,
+        );
 
         let uploads = self.font.take_uploads();
         let color_uploads = self.font.take_color_uploads();
@@ -3129,6 +3157,7 @@ impl Lumen {
                 &texts,
                 &color_texts,
                 &over_rects,
+                &over_color_texts,
                 &over_texts,
                 self.post,
             );
@@ -3154,6 +3183,40 @@ impl Lumen {
                 over_rects,
                 over_texts,
             );
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn draw_history(
+        &mut self,
+        layout: &Layout,
+        rects: &mut Vec<RectInstance>,
+        color_texts: &mut Vec<TextInstance>,
+        texts: &mut Vec<TextInstance>,
+    ) {
+        if let Some(panel) = self.history.as_mut() {
+            panel.draw(
+                &mut self.font,
+                &self.theme,
+                layout,
+                rects,
+                color_texts,
+                texts,
+            );
+        }
+    }
+
+    fn open_history(&mut self, row: VaultRow, anchor_y: Option<f32>) {
+        let request = self.next_history_request;
+        self.next_history_request = self.next_history_request.wrapping_add(1);
+        self.history = Some(history::Panel::new(row.clone(), request, anchor_y));
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let load = transcript::load(&row);
+            let _ = proxy.send_event(Msg::TranscriptLoaded(request, load));
+        });
+        if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 
@@ -3927,6 +3990,12 @@ impl Lumen {
     fn hover_hit(&mut self, layout: Layout) {
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
+        if self.history.is_some() {
+            if let Some(panel) = self.history.as_mut() {
+                panel.hover(mx, my);
+            }
+            return;
+        }
         if self.popup.is_some() {
             let changed = self
                 .popup
@@ -5380,10 +5449,7 @@ impl Lumen {
                     }
                     VaultItem::Row { row } => {
                         if let Some(row) = self.vault_panel.rows.get(row).cloned() {
-                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                let _ = cb.set_text(&row.session);
-                            }
-                            self.hud_text(format!("已复制 {} 会话 ID", row.kind), 1800);
+                            self.open_history(row, Some(y + h * 0.5));
                         }
                     }
                 }
@@ -5477,6 +5543,12 @@ impl Lumen {
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
 
+        if self.history.take().is_some() {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
         if self.rename.is_some() {
             self.commit_rename();
         }
@@ -5539,6 +5611,32 @@ impl Lumen {
         let layout = self.layout();
         let mx = self.mouse.x as f32;
         let my = self.mouse.y as f32;
+        if self.history.is_some() {
+            let (action, inside) = {
+                let panel = self.history.as_mut().unwrap();
+                (panel.click(mx, my), panel.contains_point(mx, my))
+            };
+            match action {
+                history::Action::Close => {
+                    self.history = None;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    // Clicking outside closes the popover and still reaches
+                    // the session row underneath, so switching sessions takes
+                    // one click; the close button consumes the click.
+                    if inside {
+                        return;
+                    }
+                }
+                history::Action::None => {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+            }
+        }
         if self.popup.is_some() {
             let hit = self.popup.as_ref().and_then(|popup| popup.hit(mx, my));
             if let Some((level, Some(row))) = hit {
@@ -5829,6 +5927,19 @@ impl Lumen {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.history.is_some() {
+            let dy = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y,
+                MouseScrollDelta::PixelDelta(p) => p.y as f32 / 10.0,
+            };
+            if let Some(panel) = self.history.as_mut() {
+                panel.wheel(dy);
+            }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
         // Menus are short; keep the wheel from leaking to the terminal below.
         if self.popup.is_some() {
             return;
@@ -6313,6 +6424,8 @@ impl ApplicationHandler<Msg> for Lumen {
         allow_header_drag(&window);
         self.sync_grid(event_loop);
         self.new_tab(event_loop);
+        // The session panel is the default tab: fill it on launch.
+        self.load_vault();
         window.request_redraw();
     }
 
@@ -6379,6 +6492,23 @@ impl ApplicationHandler<Msg> for Lumen {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = position;
                 let layout = self.layout();
+                if self.history.is_some() {
+                    let changed = if let Some(panel) = self.history.as_mut() {
+                        if panel.scroll_drag.is_some() {
+                            panel.drag_scroll(position.y as f32)
+                        } else {
+                            panel.hover(position.x as f32, position.y as f32)
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 if self.popup.is_some() {
                     let changed = self
                         .popup
@@ -6725,6 +6855,16 @@ impl ApplicationHandler<Msg> for Lumen {
                 }
             }
             Msg::MenuCommand(command) => self.run_menu_command(event_loop, command),
+            Msg::TranscriptLoaded(request, load) => {
+                if let Some(panel) = self.history.as_mut() {
+                    if panel.request == request {
+                        panel.set_load(load);
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                }
+            }
             Msg::FindResults(generation, results) => {
                 if generation == self.find_panel.generation {
                     self.find_panel.results = results;
@@ -7622,6 +7762,7 @@ fn scan_vault() -> Vec<VaultRow> {
                 branch,
                 session,
                 modified,
+                path: Some(path.clone()),
             },
         ));
     }
@@ -7786,6 +7927,7 @@ fn scan_opencode_sessions(home: &Path) -> Vec<VaultRow> {
             branch: git_branch(Path::new(directory)).unwrap_or_default(),
             session: id.to_string(),
             modified: updated / 1000,
+            path: None,
         });
     }
     rows

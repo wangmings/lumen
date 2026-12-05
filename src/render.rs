@@ -665,6 +665,7 @@ impl Renderer {
         texts: &[TextInstance],
         color_texts: &[TextInstance],
         overlay_rects: &[RectInstance],
+        overlay_color_texts: &[TextInstance],
         overlay_texts: &[TextInstance],
         post: PostParams,
     ) {
@@ -672,6 +673,7 @@ impl Renderer {
             && texts.is_empty()
             && color_texts.is_empty()
             && overlay_rects.is_empty()
+            && overlay_color_texts.is_empty()
             && overlay_texts.is_empty()
         {
             return;
@@ -697,6 +699,11 @@ impl Renderer {
         let color_buf = instance_buffer(&self.device, "color-text-instances", color_texts);
         let overlay_rect_buf =
             instance_buffer(&self.device, "overlay-rect-instances", overlay_rects);
+        let overlay_color_buf = instance_buffer(
+            &self.device,
+            "overlay-color-text-instances",
+            overlay_color_texts,
+        );
         let overlay_text_buf =
             instance_buffer(&self.device, "overlay-text-instances", overlay_texts);
 
@@ -765,6 +772,12 @@ impl Renderer {
                 pass.set_bind_group(0, &self.screen_bg, &[]);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..6, 0..overlay_rects.len() as u32);
+            }
+            if let Some(buf) = &overlay_color_buf {
+                pass.set_pipeline(&self.color_pipeline);
+                pass.set_bind_group(0, &self.color_bg, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..6, 0..overlay_color_texts.len() as u32);
             }
             if let Some(buf) = &overlay_text_buf {
                 pass.set_pipeline(&self.text_pipeline);
