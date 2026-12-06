@@ -442,9 +442,9 @@ impl Panel {
         // roughly #232426 over a black terminal.
         let tint = if theme.window_bg[0] < 0.5 {
             [
-                theme.menu_bg[0] * 0.45 + theme.window_bg[0] * 0.55,
-                theme.menu_bg[1] * 0.45 + theme.window_bg[1] * 0.55,
-                theme.menu_bg[2] * 0.45 + theme.window_bg[2] * 0.55,
+                theme.menu_bg[0] * 0.68 + theme.window_bg[0] * 0.32,
+                theme.menu_bg[1] * 0.68 + theme.window_bg[1] * 0.32,
+                theme.menu_bg[2] * 0.68 + theme.window_bg[2] * 0.32,
             ]
         } else {
             [theme.menu_bg[0], theme.menu_bg[1], theme.menu_bg[2]]
@@ -620,7 +620,7 @@ impl Panel {
                         rect[2] - 4.0 * s,
                         rect[3] - 4.0 * s,
                     ],
-                    color: wash(if light { 0.10 } else { 0.28 }),
+                    color: wash(if light { 0.10 } else { 0.52 }),
                     params: [6.0 * s, 0.0, 0.0, 0.0],
                     border_color: [0.0; 4],
                 });
@@ -646,6 +646,16 @@ impl Panel {
             let width = font.text_width(label, px);
             let x = rect[0] + (rect[2] - width) * 0.5;
             let base = rect[1] + (rect[3] + font.ui_ascent_at(px) - font.ui_descent_at(px)) * 0.5;
+            // A light selected segment needs dark text to stay readable.
+            let label_color = if active {
+                if light {
+                    ink
+                } else {
+                    [0.10, 0.10, 0.11, 1.0]
+                }
+            } else {
+                dim
+            };
             push_text(
                 font,
                 texts,
@@ -654,7 +664,7 @@ impl Panel {
                 x.round(),
                 base.round(),
                 px,
-                if active { ink } else { dim },
+                label_color,
             );
         }
     }
@@ -722,9 +732,15 @@ impl Panel {
                 0.0
             };
             if !light && row.role == Role::User {
-                background[0] *= 0.30;
-                background[1] *= 0.30;
-                background[2] *= 0.30;
+                // A desaturated navy: the raw palette blue is far more
+                // saturated than the band in the reference popover.
+                for channel in background.iter_mut().take(3) {
+                    *channel *= 0.30;
+                }
+                let luma = (background[0] + background[1] + background[2]) / 3.0;
+                for channel in background.iter_mut().take(3) {
+                    *channel = *channel * 0.55 + luma * 0.45;
+                }
             }
             rects.push(RectInstance {
                 rect: [left, y, content[2], row.height],

@@ -11,6 +11,7 @@ mod native_menu;
 mod popup_menu;
 mod render;
 mod session;
+mod settings;
 mod terminal;
 mod theme;
 mod transcript;
@@ -774,6 +775,10 @@ struct Lumen {
     popup: Option<popup_menu::PopupMenu>,
     /// Session history popover.
     history: Option<history::Panel>,
+    /// Live frosted-glass material, tuned from the Cmd+, window.
+    glass_params: glass::FrostedGlass,
+    /// Separate material-tuning window.
+    settings: Option<settings::SettingsWindow>,
     next_history_request: u64,
     /// Inline workspace rename.
     rename: Option<RenameState>,
@@ -907,6 +912,8 @@ impl Lumen {
             popup: None,
             history: None,
             next_history_request: 0,
+            glass_params: glass::FrostedGlass::default(),
+            settings: None,
             rename: None,
             sidebar_collapsed: false,
             right_collapsed: false,
@@ -1959,6 +1966,10 @@ impl Lumen {
                     self.toggle_theme();
                     return;
                 }
+                Some(",") => {
+                    self.toggle_settings(el);
+                    return;
+                }
                 Some("w") | Some("W") => {
                     self.close_active(el);
                     return;
@@ -1999,6 +2010,102 @@ impl Lumen {
             if let Some(tab) = self.focused_tab_mut() {
                 tab.session.write(&bytes);
             }
+        }
+    }
+
+    fn ensure_settings_window(&mut self, event_loop: &ActiveEventLoop) {
+        if self.settings.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("毛玻璃参数")
+            .with_inner_size(LogicalSize::new(430.0, 700.0))
+            .with_resizable(false)
+            .with_visible(false);
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("failed to create settings window: {e}");
+                return;
+            }
+        };
+        let renderer = Renderer::new(window.clone());
+        let params = self.glass_params;
+        self.settings = Some(settings::SettingsWindow::new(window, renderer, params));
+    }
+
+    fn toggle_settings(&mut self, event_loop: &ActiveEventLoop) {
+        self.ensure_settings_window(event_loop);
+        let Some(settings) = self.settings.as_ref() else {
+            return;
+        };
+        let visible = settings.window.is_visible().unwrap_or(false);
+        if visible {
+            settings.window.set_visible(false);
+        } else {
+            settings.window.set_visible(true);
+            settings.window.focus_window();
+            settings.window.request_redraw();
+        }
+    }
+
+    fn settings_event(&mut self, event: WindowEvent) {
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => settings.window.set_visible(false),
+            WindowEvent::Resized(size) => {
+                settings
+                    .renderer
+                    .resize(size.width.max(1), size.height.max(1));
+                settings.window.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => settings.window.request_redraw(),
+            WindowEvent::CursorMoved { position, .. } => {
+                // Layout is built in physical pixels, so keep the pointer in
+                // the same space; dividing by the scale factor made every
+                // slider miss its hit box on Retina displays.
+                settings.set_cursor(position.x as f32, position.y as f32);
+                settings.hover_at_cursor();
+                settings.drag_to_cursor();
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => match state {
+                ElementState::Pressed => settings.press(),
+                ElementState::Released => settings.release(),
+            },
+            WindowEvent::RedrawRequested => {
+                let params = settings.params();
+                settings.window.request_redraw();
+                self.glass_params = params;
+                self.draw_settings();
+            }
+            WindowEvent::Focused(true) => settings.window.request_redraw(),
+            _ => {}
+        }
+    }
+
+    fn draw_settings(&mut self) {
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        let scale = settings.window.scale_factor() as f32;
+        let uploads = self.font.take_uploads();
+        let color_uploads = self.font.take_color_uploads();
+        if let Some(r) = self.renderer.as_mut() {
+            r.upload_glyphs(uploads.clone());
+            r.upload_color_glyphs(color_uploads.clone());
+        }
+        settings.renderer.upload_glyphs(uploads);
+        settings.renderer.upload_color_glyphs(color_uploads);
+        let theme = self.theme.clone();
+        settings.draw(&mut self.font, &theme, scale);
+        if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 
@@ -3149,9 +3256,14 @@ impl Lumen {
 
         let uploads = self.font.take_uploads();
         let color_uploads = self.font.take_color_uploads();
+        if let Some(s) = self.settings.as_mut() {
+            s.renderer.upload_glyphs(uploads.clone());
+            s.renderer.upload_color_glyphs(color_uploads.clone());
+        }
         if let Some(r) = self.renderer.as_mut() {
             r.upload_glyphs(uploads);
             r.upload_color_glyphs(color_uploads);
+            r.set_glass(self.glass_params);
             r.render(
                 self.theme.window_bg,
                 &rects,
@@ -3196,6 +3308,7 @@ impl Lumen {
         texts: &mut Vec<TextInstance>,
     ) {
         if let Some(panel) = self.history.as_mut() {
+            panel.glass = self.glass_params;
             panel.draw(
                 &mut self.font,
                 &self.theme,
@@ -6425,12 +6538,21 @@ impl ApplicationHandler<Msg> for Lumen {
         allow_header_drag(&window);
         self.sync_grid(event_loop);
         self.new_tab(event_loop);
+        // Created hidden up front so its glyph atlas receives the same
+        // uploads as the main window; Cmd+, only toggles visibility.
+        self.ensure_settings_window(event_loop);
         // The session panel is the default tab: fill it on launch.
         self.load_vault();
         window.request_redraw();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let Some(settings) = &self.settings {
+            if settings.window.id() == _id {
+                self.settings_event(event);
+                return;
+            }
+        }
         match event {
             WindowEvent::CloseRequested => self.request_exit(event_loop),
             WindowEvent::Resized(size) => {

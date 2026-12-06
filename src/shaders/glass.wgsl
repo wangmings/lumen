@@ -100,9 +100,7 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
     // the backdrop into a uniform grey and loses the glow.
     let base = v.tint.rgb * clamp(v.tint.a, 0.0, 1.0);
     let glow_src = mix(rgb, v.tint.rgb, clamp(v.params.z, 0.0, 1.0));
-    // A slight cool cast keeps the glow reading as macOS vibrancy instead of
-    // a copy of whatever colours happen to sit behind the popover.
-    let glow = glow_src * clamp(material.extras.x, 0.0, 1.0) * vec3<f32>(0.94, 0.99, 1.08);
+    let glow = glow_src * clamp(material.extras.x, 0.0, 1.0);
     rgb = vec3<f32>(1.0) - (vec3<f32>(1.0) - base) * (vec3<f32>(1.0) - glow);
 
     let d = rounded_distance(v.local, v.size, v.params.x);

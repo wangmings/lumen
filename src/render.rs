@@ -87,6 +87,11 @@ pub struct Renderer {
     blur_pipeline: wgpu::RenderPipeline,
     blur_layout: wgpu::BindGroupLayout,
     blur_sampler: wgpu::Sampler,
+    /// Rewritable so the tuning window can change the blur radius live.
+    blur_h_buf: Option<wgpu::Buffer>,
+    blur_v_buf: Option<wgpu::Buffer>,
+    blur_low: (u32, u32),
+    glass: crate::glass::FrostedGlass,
     text_pipeline: wgpu::RenderPipeline,
     color_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
@@ -746,6 +751,10 @@ impl Renderer {
             blur_pipeline,
             blur_layout,
             blur_sampler,
+            blur_h_buf: None,
+            blur_v_buf: None,
+            blur_low: (1, 1),
+            glass: crate::glass::FrostedGlass::default(),
             text_pipeline,
             color_pipeline,
             post_pipeline,
@@ -857,7 +866,7 @@ impl Renderer {
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
                     contents: bytemuck::bytes_of(&BlurUniform { size, dir }),
-                    usage: wgpu::BufferUsages::UNIFORM,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 })
         };
         let down_buf = blur_uniform(
@@ -865,7 +874,7 @@ impl Renderer {
             [0.0; 4],
             "backdrop-downsample-uniform",
         );
-        let kernel = crate::glass::FrostedGlass::default().kernel_radius();
+        let kernel = self.glass.kernel_radius();
         let blur_h_buf = blur_uniform(
             [low_w as f32, low_h as f32, low_w as f32, low_h as f32],
             [1.0, 0.0, kernel, 0.0],
@@ -921,6 +930,9 @@ impl Renderer {
         self.scene_view = Some(view);
         self.backdrop_tex = Some(backdrop);
         self.backdrop_view = Some(backdrop_view);
+        self.blur_h_buf = Some(blur_h_buf);
+        self.blur_v_buf = Some(blur_v_buf);
+        self.blur_low = (low_w, low_h);
         self.blur_a_tex = Some(blur_a);
         self.blur_a_view = Some(blur_a_view);
         self.blur_b_tex = Some(blur_b);
@@ -929,6 +941,56 @@ impl Renderer {
         self.blur_h_bg = Some(blur_h_bg);
         self.blur_v_bg = Some(blur_v_bg);
         self.post_bg = Some(bg);
+    }
+
+    /// Update the live material parameters (used by the tuning window).
+    pub fn set_glass(&mut self, glass: crate::glass::FrostedGlass) {
+        self.glass = glass;
+        self.write_glass_material();
+        self.write_blur_kernel();
+    }
+
+    fn write_glass_material(&self) {
+        let g = self.glass;
+        self.queue.write_buffer(
+            &self.glass_material_buf,
+            0,
+            bytemuck::bytes_of(&[
+                g.saturation,
+                g.brightness,
+                g.contrast,
+                g.highlight_opacity,
+                g.glow,
+                0.0,
+                0.0,
+                0.0,
+            ]),
+        );
+    }
+
+    fn write_blur_kernel(&self) {
+        let (Some(h), Some(v)) = (&self.blur_h_buf, &self.blur_v_buf) else {
+            return;
+        };
+        let (low_w, low_h) = self.blur_low;
+        let size = [low_w as f32, low_h as f32, low_w as f32, low_h as f32];
+        let kernel = self.glass.kernel_radius();
+        self.queue.write_buffer(
+            h,
+            0,
+            bytemuck::bytes_of(&BlurUniform {
+                size,
+                dir: [1.0, 0.0, kernel, 0.0],
+            }),
+        );
+        self.queue.write_buffer(
+            v,
+            0,
+            bytemuck::bytes_of(&BlurUniform {
+                size,
+                dir: [0.0, 1.0, kernel, 0.0],
+            }),
+        );
     }
 
     pub fn width(&self) -> u32 {
@@ -1070,21 +1132,7 @@ impl Renderer {
         let has_glass = overlay_rects
             .first()
             .is_some_and(|rect| rect.params[3] > 0.5);
-        let glass_material = crate::glass::FrostedGlass::default();
-        self.queue.write_buffer(
-            &self.glass_material_buf,
-            0,
-            bytemuck::bytes_of(&[
-                glass_material.saturation,
-                glass_material.brightness,
-                glass_material.contrast,
-                glass_material.highlight_opacity,
-                glass_material.glow,
-                0.0,
-                0.0,
-                0.0,
-            ]),
-        );
+        self.write_glass_material();
         let glass_bg = has_glass.then(|| {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("frosted-glass-bg"),

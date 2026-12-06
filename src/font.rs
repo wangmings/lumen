@@ -56,6 +56,7 @@ impl Glyph {
     };
 }
 
+#[derive(Clone)]
 pub struct GlyphUpload {
     pub x: u32,
     pub y: u32,
@@ -65,6 +66,7 @@ pub struct GlyphUpload {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub struct ColorUpload {
     pub x: u32,
     pub y: u32,

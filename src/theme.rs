@@ -13,6 +13,7 @@ pub const fn srgb(hex: u32, a: f32) -> Rgba {
     [r, g, b, a]
 }
 
+#[derive(Clone)]
 pub struct Theme {
     pub window_bg: Rgba,
     /// Slightly darker surface for panes without keyboard focus, so the

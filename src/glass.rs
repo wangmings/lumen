@@ -14,7 +14,9 @@ pub struct FrostedGlass {
     /// material tint. The layer itself stays opaque so the sharp scene behind
     /// it cannot bleed through.
     pub opacity: f32,
-    /// Backdrop colour saturation.
+    /// Backdrop colour saturation. Dark materials desaturate the backdrop --
+    /// a value below 1 is intentional, otherwise terminal colours bleed
+    /// through as green/cyan smear instead of a neutral frost.
     pub saturation: f32,
     /// Backdrop brightness.
     pub brightness: f32,
@@ -43,7 +45,7 @@ impl Default for FrostedGlass {
         Self {
             blur_radius: 24.0,
             opacity: 0.72,
-            saturation: 1.15,
+            saturation: 0.45,
             brightness: 1.05,
             contrast: 1.05,
             tint_opacity: 0.12,
