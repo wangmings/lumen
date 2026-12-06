@@ -2036,17 +2036,29 @@ impl Lumen {
 
     fn toggle_settings(&mut self, event_loop: &ActiveEventLoop) {
         self.ensure_settings_window(event_loop);
-        let Some(settings) = self.settings.as_ref() else {
-            return;
-        };
-        let visible = settings.window.is_visible().unwrap_or(false);
+        let visible = self
+            .settings
+            .as_ref()
+            .map(|s| s.window.is_visible().unwrap_or(false))
+            .unwrap_or(false);
         if visible {
-            settings.window.set_visible(false);
-        } else {
-            settings.window.set_visible(true);
-            settings.window.focus_window();
-            settings.window.request_redraw();
+            if let Some(s) = &self.settings {
+                s.window.set_visible(false);
+            }
+            return;
         }
+        if let Some(s) = &mut self.settings {
+            s.window.set_visible(true);
+            s.window.focus_window();
+            // The window was created hidden and has never been mapped, so the
+            // swapchain must be synced to its real size before the first
+            // frame or the window opens blank.
+            let size = s.window.inner_size();
+            s.renderer.resize(size.width.max(1), size.height.max(1));
+            s.start_pump(std::time::Duration::from_millis(700));
+            s.window.request_redraw();
+        }
+        self.draw_settings();
     }
 
     fn settings_event(&mut self, event: WindowEvent) {
@@ -2079,10 +2091,26 @@ impl Lumen {
                 ElementState::Released => settings.release(),
             },
             WindowEvent::RedrawRequested => {
+                // Draw whatever frame was asked for. Never request another one
+                // here: a hidden window has no vsync, so a self-requesting
+                // redraw handler becomes an unthrottled loop that starves the
+                // main thread.
                 let params = settings.params();
-                settings.window.request_redraw();
                 self.glass_params = params;
                 self.draw_settings();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                use winit::keyboard::{Key, NamedKey};
+                let cmd = self.mods.super_key();
+                let close = matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                    || (cmd && event.logical_key.to_text() == Some(","));
+                if close {
+                    settings.window.set_visible(false);
+                    if let Some(w) = &self.window {
+                        w.focus_window();
+                        w.request_redraw();
+                    }
+                }
             }
             WindowEvent::Focused(true) => settings.window.request_redraw(),
             _ => {}
@@ -2104,8 +2132,11 @@ impl Lumen {
         settings.renderer.upload_color_glyphs(color_uploads);
         let theme = self.theme.clone();
         settings.draw(&mut self.font, &theme, scale);
-        if let Some(w) = &self.window {
-            w.request_redraw();
+        // Repaint the popover only when the material actually changed.
+        if settings.take_dirty() {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
     }
 
@@ -7147,6 +7178,16 @@ impl ApplicationHandler<Msg> for Lumen {
         if let Some((_, until)) = &self.hud {
             if *until > now && *until < next {
                 next = *until;
+            }
+        }
+        // The first frame after a hidden window is shown can be dropped before
+        // the compositor maps it, leaving an empty window until the next input
+        // event. Keep producing frames briefly so the first paint cannot be
+        // lost, then stop (this never runs once the pump deadline passes).
+        if let Some(settings) = self.settings.as_mut() {
+            if settings.window.is_visible().unwrap_or(false) && settings.wants_pump() {
+                settings.window.request_redraw();
+                next = next.min(now + Duration::from_millis(16));
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));

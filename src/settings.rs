@@ -150,6 +150,11 @@ pub struct SettingsWindow {
     reset: [f32; 4],
     reset_hover: bool,
     status: Option<(String, std::time::Instant)>,
+    /// Set when the material changed; the preview only repaints then.
+    dirty: bool,
+    /// While set, keep producing frames so the first paint lands after the
+    /// window is actually mapped.
+    pump_until: Option<std::time::Instant>,
 }
 
 impl SettingsWindow {
@@ -165,11 +170,37 @@ impl SettingsWindow {
             reset: [0.0; 4],
             reset_hover: false,
             status: None,
+            dirty: false,
+            pump_until: None,
+        }
+    }
+
+    /// Ask for frames for a short while after the window is shown.
+    pub fn start_pump(&mut self, duration: std::time::Duration) {
+        self.pump_until = Some(std::time::Instant::now() + duration);
+    }
+
+    pub fn wants_pump(&mut self) -> bool {
+        match self.pump_until {
+            Some(until) => {
+                if std::time::Instant::now() >= until {
+                    self.pump_until = None;
+                    false
+                } else {
+                    true
+                }
+            }
+            None => false,
         }
     }
 
     pub fn params(&self) -> FrostedGlass {
         self.params
+    }
+
+    /// Whether the material changed since the last call.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
     }
 
     fn value_of(&self, index: usize) -> f32 {
@@ -181,6 +212,7 @@ impl SettingsWindow {
         let clamped = value.clamp(row.min, row.max);
         let stepped = (clamped / row.step).round() * row.step;
         (row.set)(&mut self.params, stepped.clamp(row.min, row.max));
+        self.dirty = true;
         self.window.request_redraw();
     }
 
@@ -193,6 +225,7 @@ impl SettingsWindow {
         let (x, y) = self.cursor;
         if point_in(self.reset, x, y) {
             self.params = FrostedGlass::default();
+            self.dirty = true;
             let now = std::time::Instant::now();
             self.status = Some(("已恢复默认参数".to_string(), now));
             self.window.request_redraw();
@@ -247,6 +280,15 @@ impl SettingsWindow {
 
     pub fn draw(&mut self, font: &mut FontSet, theme: &Theme, scale: f32) {
         let size = self.window.inner_size();
+        eprintln!(
+            "[glass] draw size={}x{} scale={} renderer={}x{} visible={:?}",
+            size.width,
+            size.height,
+            scale,
+            self.renderer.width(),
+            self.renderer.height(),
+            self.window.is_visible()
+        );
         if size.width == 0 || size.height == 0 {
             return;
         }

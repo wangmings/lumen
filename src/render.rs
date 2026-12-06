@@ -1158,14 +1158,23 @@ impl Renderer {
             })
         });
 
-        let (frame, suboptimal) = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => (f, false),
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => (f, true),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return;
+        // A freshly mapped window reports Outdated on its first frame. Retry
+        // once after reconfiguring so the window is painted immediately
+        // instead of staying blank until the next input event.
+        let mut retried = false;
+        let (frame, suboptimal) = loop {
+            match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f) => break (f, false),
+                wgpu::CurrentSurfaceTexture::Suboptimal(f) => break (f, true),
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    if retried {
+                        return;
+                    }
+                    retried = true;
+                    self.surface.configure(&self.device, &self.config);
+                }
+                _ => return,
             }
-            _ => return,
         };
         let frame_view = frame
             .texture
