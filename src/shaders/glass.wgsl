@@ -65,10 +65,11 @@ fn rounded_distance(p: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
-// Cheap value hash used only to dither the final colour. An 8-bit target
-// otherwise shows banding when a near-black glass covers a gradient.
-fn hash21(p: vec2<f32>) -> f32 {
-    return fract(sin(dot(p, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+// Interleaved gradient noise: a low-discrepancy dither with no visible
+// structure. A sin-based hash leaves faint diagonal/vertical patterns of its
+// own, which is exactly what we are trying to remove.
+fn ign(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 
 @fragment
@@ -94,19 +95,15 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
     rgb = (rgb - vec3<f32>(0.5)) * material.grading.z + vec3<f32>(0.5);
     rgb = max(rgb * material.grading.y, vec3<f32>(0.0));
 
-    // `tint.a` is the material opacity: 0.72 means 72% panel surface and only
-    // 28% blurred backdrop. Nothing here is alpha-blended against the sharp
-    // scene, so no text can bleed through.
-    let backdrop_share = clamp(1.0 - v.tint.a, 0.0, 1.0);
-    rgb = mix(v.tint.rgb, rgb, backdrop_share);
-    rgb = mix(rgb, v.tint.rgb, clamp(v.params.z, 0.0, 1.0));
-
-    // Dark materials lift blacks toward mid grey. Without this the surface
-    // reads as translucent black instead of frosted glass. The lift is scaled
-    // by how dark the panel tint is, so a light theme is not washed out.
-    let tint_luma = dot(v.tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let lift = clamp(material.extras.x, 0.0, 1.0) * clamp(1.0 - tint_luma, 0.0, 1.0);
-    rgb += (vec3<f32>(1.0) - rgb) * lift;
+    // Vibrancy: the panel colour is the base surface and the blurred backdrop
+    // is screen-blended on top (PlusL). Mixing the other way round flattens
+    // the backdrop into a uniform grey and loses the glow.
+    let base = v.tint.rgb * clamp(v.tint.a, 0.0, 1.0);
+    let glow_src = mix(rgb, v.tint.rgb, clamp(v.params.z, 0.0, 1.0));
+    // A slight cool cast keeps the glow reading as macOS vibrancy instead of
+    // a copy of whatever colours happen to sit behind the popover.
+    let glow = glow_src * clamp(material.extras.x, 0.0, 1.0) * vec3<f32>(0.94, 0.99, 1.08);
+    rgb = vec3<f32>(1.0) - (vec3<f32>(1.0) - base) * (vec3<f32>(1.0) - glow);
 
     let d = rounded_distance(v.local, v.size, v.params.x);
     let coverage = 1.0 - smoothstep(-0.75, 0.75, d);
@@ -120,8 +117,12 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
     let border_strength = rim * clamp(v.border.a, 0.0, 1.0);
     rgb = mix(rgb, v.border.rgb, border_strength);
 
-    // Dither to hide 8-bit banding in large, smooth, dark areas.
-    rgb += vec3<f32>((hash21(v.pos.xy) - 0.5) * (1.6 / 255.0));
+    // Triangular dither at one 8-bit step hides contour banding in the very
+    // low-contrast gradient this material produces over dark content.
+    let n1 = ign(v.pos.xy);
+    let n2 = ign(v.pos.xy + vec2<f32>(37.0, 17.0));
+    let dither = (n1 + n2 - 1.0) * (1.0 / 255.0);
+    rgb += vec3<f32>(dither);
 
     return vec4<f32>(rgb, coverage);
 }

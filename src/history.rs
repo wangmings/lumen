@@ -603,11 +603,10 @@ impl Panel {
                 [1.0, 1.0, 1.0, alpha]
             }
         };
-        // The segmented control is a clearly lighter track than the glass
-        // surface, as in the macOS popover material.
+        // macOS popovers use a dark track with a lighter selected segment.
         rects.push(RectInstance {
             rect: bar,
-            color: wash(if light { 0.05 } else { 0.30 }),
+            color: wash(if light { 0.05 } else { 0.06 }),
             params: [7.0 * s, 0.0, 0.0, 0.0],
             border_color: [0.0; 4],
         });
@@ -621,12 +620,12 @@ impl Panel {
                         rect[2] - 4.0 * s,
                         rect[3] - 4.0 * s,
                     ],
-                    color: wash(if light { 0.10 } else { 0.40 }),
+                    color: wash(if light { 0.10 } else { 0.28 }),
                     params: [6.0 * s, 0.0, 0.0, 0.0],
                     border_color: [0.0; 4],
                 });
             } else if self.tab_hover == Some(tab) {
-                let hover = wash(if light { 0.07 } else { 0.34 });
+                let hover = wash(if light { 0.07 } else { 0.10 });
                 rects.push(RectInstance {
                     rect: [
                         rect[0] + 2.0 * s,
@@ -709,12 +708,24 @@ impl Panel {
                 continue;
             }
             let color = role_color(theme, row.role);
+            // Only the user turn carries a full-width wash in the reference
+            // popover; assistant and tool turns rely on their accent bar.
+            let light = theme.window_bg[0] > 0.5;
             let mut background = color;
-            background[3] = match row.role {
-                Role::User => 0.06,
-                Role::Assistant => 0.04,
-                _ => 0.035,
+            background[3] = if row.role == Role::User {
+                if light {
+                    0.10
+                } else {
+                    0.32
+                }
+            } else {
+                0.0
             };
+            if !light && row.role == Role::User {
+                background[0] *= 0.30;
+                background[1] *= 0.30;
+                background[2] *= 0.30;
+            }
             rects.push(RectInstance {
                 rect: [left, y, content[2], row.height],
                 color: background,

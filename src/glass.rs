@@ -32,10 +32,10 @@ pub struct FrostedGlass {
     pub highlight_opacity: f32,
     /// Outer drop shadow.
     pub shadow_opacity: f32,
-    /// Dark materials lift blacks toward mid grey instead of only tinting
-    /// them; this is what makes macOS glass read as frosted rather than
-    /// merely translucent black.
-    pub lighten: f32,
+    /// Gain applied to the blurred backdrop before it is screen-blended over
+    /// the panel colour. This vibrancy glow is what makes the frosted surface
+    /// show soft waves of the content behind it.
+    pub glow: f32,
 }
 
 impl Default for FrostedGlass {
@@ -52,15 +52,15 @@ impl Default for FrostedGlass {
             border_width: 1.0,
             highlight_opacity: 0.18,
             shadow_opacity: 0.16,
-            lighten: 0.02,
+            glow: 0.75,
         }
     }
 }
 
 impl FrostedGlass {
     /// Kernel radius in the low-resolution blur target. The backdrop is
-    /// downsampled 8x before blurring, so a 24pt radius lands at 3 low-res
-    /// texels and the downsample itself supplies the rest of the smoothing.
+    /// downsampled 8x before blurring, so the kernel is expressed in those
+    /// texels; the box downsample supplies part of the total smoothing.
     pub fn kernel_radius(&self) -> f32 {
         (self.blur_radius * 0.42).clamp(2.0, 24.0)
     }

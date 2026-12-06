@@ -236,6 +236,10 @@ impl Renderer {
 
         let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
         let scene_format = wgpu::TextureFormat::Rgba8Unorm;
+        // The blur targets keep 16-bit floats: a near-black glass over a
+        // smooth gradient shows 8-bit contour steps ("stair" banding)
+        // otherwise, even when the blur kernel itself is correct.
+        let blur_format = wgpu::TextureFormat::Rgba16Float;
         let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rect-pipeline"),
             layout: Some(&rect_layout),
@@ -421,7 +425,7 @@ impl Renderer {
                 entry_point: Some("fs_blur"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: scene_format,
+                    format: blur_format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -446,7 +450,7 @@ impl Renderer {
                 entry_point: Some("fs_down"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: scene_format,
+                    format: blur_format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -838,7 +842,7 @@ impl Renderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
@@ -1075,7 +1079,7 @@ impl Renderer {
                 glass_material.brightness,
                 glass_material.contrast,
                 glass_material.highlight_opacity,
-                glass_material.lighten,
+                glass_material.glow,
                 0.0,
                 0.0,
                 0.0,

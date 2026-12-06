@@ -32,25 +32,30 @@ fn vs(@builtin(vertex_index) index: u32) -> VertexOut {
     return out;
 }
 
-/// 4x4 box-ish downsample. Each bilinear tap already averages 2x2 source
-/// texels, and nine taps spread across the destination footprint cover the
-/// rest without aliasing.
+/// Exact box downsample for an 8x footprint.
+///
+/// A bilinear tap already averages 2x2 source texels, so four taps at
+/// (+-1, +-3) source pixels tile the whole 8x8 footprint with equal weight.
+/// Sparse taps (or a centre-weighted stencil) leave gaps that alias vertical
+/// terminal text into visible vertical stripes.
 @fragment
 fn fs_down(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = position.xy / blur.size.xy;
     let ratio = blur.size.zw / blur.size.xy;
     let texel = vec2<f32>(1.0) / blur.size.zw;
-    let step_uv = texel * ratio * 0.5;
-    var sum = textureSample(source, source_sampler, uv) * 4.0;
-    sum += textureSample(source, source_sampler, uv + vec2<f32>(-step_uv.x, -step_uv.y));
-    sum += textureSample(source, source_sampler, uv + vec2<f32>(step_uv.x, -step_uv.y));
-    sum += textureSample(source, source_sampler, uv + vec2<f32>(-step_uv.x, step_uv.y));
-    sum += textureSample(source, source_sampler, uv + vec2<f32>(step_uv.x, step_uv.y));
-    sum += textureSample(source, source_sampler, uv + vec2<f32>(-step_uv.x, 0.0));
-    sum += textureSample(source, source_sampler, uv + vec2<f32>(step_uv.x, 0.0));
-    sum += textureSample(source, source_sampler, uv + vec2<f32>(0.0, -step_uv.y));
-    sum += textureSample(source, source_sampler, uv + vec2<f32>(0.0, step_uv.y));
-    return sum / 12.0;
+    // 1 source pixel and 3 source pixels out from the texel centre.
+    let o1 = texel * (ratio * 0.125);
+    let o3 = texel * (ratio * 0.375);
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i += 1) {
+        let ox = select(-o1.x, o1.x, (i & 1) == 1);
+        let oy = select(-o1.y, o1.y, (i & 2) == 2);
+        sum += textureSample(source, source_sampler, uv + vec2<f32>(ox, oy));
+        let bx = select(-o3.x, o3.x, (i & 1) == 1);
+        let by = select(-o3.y, o3.y, (i & 2) == 2);
+        sum += textureSample(source, source_sampler, uv + vec2<f32>(bx, by));
+    }
+    return sum * 0.125;
 }
 
 /// One axis of the separable Gaussian. The uniform carries the axis so the
