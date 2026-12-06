@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod font;
+mod glass;
 mod history;
 mod input;
 mod menu;

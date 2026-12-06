@@ -6,10 +6,10 @@ use winit::keyboard::{Key, NamedKey};
 
 use crate::transcript::{LoadState, Role};
 use crate::{
-    agent_from_kind, clip_rects_rect, clip_texts_rect, draw_scroll_thumb, push_text,
-    push_text_bold, scrollbar_alpha, scrollbar_grab, scrollbar_offset_for, FontSet, Icon, Layout,
-    RectInstance, ScrollDrag, ScrollbarGeom, ScrollbarPaint, TextInstance, Theme, VaultRow,
-    SCROLLBAR_HIDE_DELAY,
+    agent_from_kind, clip_rects_rect, clip_texts_rect, draw_scroll_thumb, glass::FrostedGlass,
+    push_text, push_text_bold, scrollbar_alpha, scrollbar_grab, scrollbar_offset_for, FontSet,
+    Icon, Layout, RectInstance, ScrollDrag, ScrollbarGeom, ScrollbarPaint, TextInstance, Theme,
+    VaultRow, SCROLLBAR_HIDE_DELAY,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,7 @@ pub struct Panel {
     pub request: u64,
     pub tab: Tab,
     pub load: LoadState,
+    pub glass: FrostedGlass,
     pub scroll: f32,
     pub scroll_drag: Option<ScrollDrag>,
     pub last_scroll: Option<Instant>,
@@ -184,6 +185,7 @@ impl Panel {
             anchor_y,
             tab: Tab::Transcript,
             load: LoadState::Loading,
+            glass: FrostedGlass::default(),
             scroll: 0.0,
             scroll_drag: None,
             last_scroll: None,
@@ -435,12 +437,39 @@ impl Panel {
         self.s = s;
         self.rect = panel_rect(layout, self.anchor_y);
         let rect = self.rect;
+        // The dark material sits between the menu surface and the window
+        // background; measured against the reference popover it lands at
+        // roughly #232426 over a black terminal.
+        let tint = if theme.window_bg[0] < 0.5 {
+            [
+                theme.menu_bg[0] * 0.45 + theme.window_bg[0] * 0.55,
+                theme.menu_bg[1] * 0.45 + theme.window_bg[1] * 0.55,
+                theme.menu_bg[2] * 0.45 + theme.window_bg[2] * 0.55,
+            ]
+        } else {
+            [theme.menu_bg[0], theme.menu_bg[1], theme.menu_bg[2]]
+        };
         rects.push(RectInstance {
             rect,
-            color: theme.history_bg,
-            params: [10.0 * s, 1.0 * s, 0.0, 0.0],
-            border_color: theme.tabbar_line,
+            color: [tint[0], tint[1], tint[2], self.glass.opacity],
+            // params.w marks this rect for the frosted-glass pass:
+            // x = corner radius, y = border width, z = tint opacity.
+            params: [
+                self.glass.corner_radius * s,
+                self.glass.border_width * s,
+                self.glass.tint_opacity,
+                1.0,
+            ],
+            border_color: [
+                theme.menu_border[0],
+                theme.menu_border[1],
+                theme.menu_border[2],
+                self.glass.border_opacity,
+            ],
         });
+        // Shadow rings are pushed after the surface so the renderer can treat
+        // the first overlay rect as the glass layer.
+        self.draw_shadow(rects);
         self.draw_arrow(theme, rects);
 
         self.draw_header(font, theme, rects, color_texts, texts);
@@ -566,9 +595,19 @@ impl Panel {
             self.rect[2] - 24.0 * s,
             TAB_H * s,
         ];
+        let light = theme.window_bg[0] > 0.5;
+        let wash = |alpha: f32| {
+            if light {
+                [0.0, 0.0, 0.0, alpha]
+            } else {
+                [1.0, 1.0, 1.0, alpha]
+            }
+        };
+        // The segmented control is a clearly lighter track than the glass
+        // surface, as in the macOS popover material.
         rects.push(RectInstance {
             rect: bar,
-            color: theme.panel_input_bg,
+            color: wash(if light { 0.05 } else { 0.30 }),
             params: [7.0 * s, 0.0, 0.0, 0.0],
             border_color: [0.0; 4],
         });
@@ -582,16 +621,12 @@ impl Panel {
                         rect[2] - 4.0 * s,
                         rect[3] - 4.0 * s,
                     ],
-                    color: theme.sidebar_item_hover,
+                    color: wash(if light { 0.10 } else { 0.40 }),
                     params: [6.0 * s, 0.0, 0.0, 0.0],
                     border_color: [0.0; 4],
                 });
             } else if self.tab_hover == Some(tab) {
-                let hover = if theme.window_bg[0] > 0.5 {
-                    [0.0, 0.0, 0.0, 0.06]
-                } else {
-                    [1.0, 1.0, 1.0, 0.06]
-                };
+                let hover = wash(if light { 0.07 } else { 0.34 });
                 rects.push(RectInstance {
                     rect: [
                         rect[0] + 2.0 * s,
@@ -675,7 +710,11 @@ impl Panel {
             }
             let color = role_color(theme, row.role);
             let mut background = color;
-            background[3] = 0.035;
+            background[3] = match row.role {
+                Role::User => 0.06,
+                Role::Assistant => 0.04,
+                _ => 0.035,
+            };
             rects.push(RectInstance {
                 rect: [left, y, content[2], row.height],
                 color: background,
@@ -899,6 +938,35 @@ impl Panel {
         };
     }
 
+    fn draw_shadow(&self, rects: &mut Vec<RectInstance>) {
+        let s = self.s;
+        let alpha = self.glass.shadow_opacity;
+        if alpha <= 0.0 {
+            return;
+        }
+        // Stacked 1px rings approximate a soft drop shadow without a second
+        // render pass. Rings are drawn outside the panel, so the opaque glass
+        // fill still covers the interior cleanly.
+        let steps = 22;
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let spread = i as f32 * s;
+            let ring_alpha = alpha * (1.0 - t).powi(2) * 0.5;
+            let shadow = [0.0, 0.0, 0.0, ring_alpha];
+            rects.push(RectInstance {
+                rect: [
+                    self.rect[0] - spread,
+                    self.rect[1] - spread,
+                    self.rect[2] + spread * 2.0,
+                    self.rect[3] + spread * 2.0,
+                ],
+                color: [0.0; 4],
+                params: [(self.glass.corner_radius + i as f32) * s, s, 1.0, 0.0],
+                border_color: shadow,
+            });
+        }
+    }
+
     fn draw_arrow(&self, theme: &Theme, rects: &mut Vec<RectInstance>) {
         let Some(anchor) = self.anchor_y else {
             return;
@@ -910,7 +978,9 @@ impl Panel {
             self.rect[1] + self.rect[3] - 18.0 * s,
         );
         push_triangle(rects, x, y, 9.0 * s, 16.0 * s, theme.tabbar_line);
-        push_triangle(rects, x + s, y, 7.0 * s, 11.0 * s, theme.history_bg);
+        // The notch paints the same surface colour as the glass panel, since a
+        // backdrop sample cannot be extended past the panel's edge.
+        push_triangle(rects, x + s, y, 7.0 * s, 11.0 * s, theme.menu_bg);
     }
 
     fn draw_resize_handle(&self, theme: &Theme, rects: &mut Vec<RectInstance>) {
