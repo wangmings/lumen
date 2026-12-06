@@ -1512,6 +1512,14 @@ impl Lumen {
         }
     }
 
+    /// Right edge of the header icon row, so content that normally starts at
+    /// the pane's left edge can avoid the traffic lights when the sidebar is
+    /// collapsed.
+    fn header_icons_end(&self, s: f32) -> f32 {
+        let count = 6.0;
+        self.traffic_offset(s) + 4.0 * s + count * (ICON_BTN + ICON_GAP) * s - ICON_GAP * s
+    }
+
     fn header_left_icons(&self, layout: &Layout) -> Vec<(Icon, [f32; 4])> {
         let s = layout.s;
         let size = ICON_BTN * s;
@@ -2330,11 +2338,15 @@ impl Lumen {
             let crumb_h = 14.0 * s;
             let crumb_y = (layout.breadcrumb_h - crumb_h) * 0.5;
             let crumb_color = self.theme.tab_text;
+            // With the sidebar collapsed the pane starts at x = 0, so the
+            // breadcrumb has to clear the traffic lights and the header icon
+            // row instead of sliding underneath them.
+            let crumb_x = layout.center_x.max(self.header_icons_end(s) + 8.0 * s);
             if let Some(g) = self.font.icon(Icon::FolderClosed.ch(), (15.0 * s).round()) {
                 if g.w > 0.0 {
                     texts.push(TextInstance {
                         rect: [
-                            (layout.center_x + 8.0 * s).round(),
+                            (crumb_x + 8.0 * s).round(),
                             (crumb_y + (16.0 * s - g.h) * 0.5).round(),
                             g.w,
                             g.h,
@@ -2352,7 +2364,7 @@ impl Lumen {
                 &mut texts,
                 0,
                 "~",
-                (layout.center_x + 30.0 * s).round(),
+                (crumb_x + 30.0 * s).round(),
                 crumb_base.round(),
                 crumb_px,
                 crumb_color,
