@@ -16,6 +16,9 @@
 - **点击定位**：在当前 shell 输入行单击，即可把 shell 光标移动到点击位置（Ghostty 同款 cursor-click-to-move 思路，需要 zsh，集成自动启用）。
 - **CJK / 宽字符**：中文与宽字符可正常显示（字体需覆盖相应字形）。
 - **HiDPI**：按窗口 `scale_factor` 重新计算字号、图集和网格。
+- **会话面板**：右侧可切换「文件 / 查找 / 会话 / Dock」，会话页聚合 Claude、Codex、OpenCode 的本地记录。
+- **毛玻璃会话历史**：点击会话行弹出固定尺寸的历史浮层，背景由自绘 GPU 毛玻璃实现（降采样 + 可分离高斯 + vibrancy 合成），不依赖任何系统模糊 API。
+- **参数调试窗口**：`Cmd+,` 打开独立窗口，实时调整毛玻璃的 12 个材质参数并立即预览。
 
 ## 架构
 
@@ -35,9 +38,50 @@
 │                         ├─ SDF 圆角矩形管线（标签栏、背景、光标、选区）   │
 │                         ├─ 字形图集管线（swash → 4096² R8 atlas）         │
 │                         ├─ 离屏 Rgba8Unorm 场景纹理                      │
+│                         ├─ frosted.rs 毛玻璃（1/8 降采样 + 两次高斯 +     │
+│                         │   vibrancy 合成，见「毛玻璃背景」）              │
 │                         └─ post.wgsl 全屏色彩后处理 → swapchain          │
+│                                                                          │
+│  settings.rs（Cmd+,）──► 第二个 winit 窗口 + 独立 Renderer，             │
+│                          滑块实时写回 frosted::FrostedGlass              │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
+
+### 毛玻璃背景
+
+会话历史浮层的背景完全由 Lumen 自绘，没有调用 `NSVisualEffectView` 之类的系统材质。实现集中在三处：
+
+| 位置 | 内容 |
+| --- | --- |
+| `src/frosted.rs` | `FrostedGlass`（12 个材质参数）+ `GlassRenderer`（管线、纹理、对外接口） |
+| `src/shaders/blur.wgsl` | 8×8 盒式降采样 + 可分离高斯的一轴 |
+| `src/shaders/glass.wgsl` | vibrancy 合成、色调、边框、边缘高光、抖动 |
+
+每帧的处理链（只在浮层打开时执行）：
+
+```
+scene 纹理
+  └─ 复制到 backdrop
+      └─ 降采样到 1/8（精确 8×8 盒式，避免文字图形残留）
+          └─ 横向高斯（17 taps，Rgba16Float 中间纹理）
+              └─ 纵向高斯
+                  └─ 合成：模糊背景 × glow 以 screen 叠到面板底色上，
+                     再叠色调、1px 描边、内侧高光，最后加抖动消色带
+```
+
+对外接口只有 5 个，`render.rs` 只负责在正确的时机调用：
+
+```rust
+GlassRenderer::new(device, scene_format)
+GlassRenderer::resize(device, screen_buf, w, h)
+GlassRenderer::set_params(queue, params)   // 参数变化时调用
+GlassRenderer::blur(encoder, scene_tex, w, h)
+GlassRenderer::draw(pass, overlay_instances)
+```
+
+玻璃层是**不透明覆盖**而非 alpha 混合：透明感来自模糊结果本身，否则背后清晰的文字会透出来。
+
+按 `Cmd+,` 打开的调参窗口会实时修改这些参数，滑块写回 `FrostedGlass` 后只更新 uniform，不重建管线。
 
 ### 为什么是 `libghostty-vt` 而不是 App 级 `libghostty`
 
@@ -101,6 +145,7 @@ cargo run
 | `Cmd+C` | 复制选区（无选区时不做任何事） |
 | `Cmd+V` | 粘贴（自动识别 bracketed paste） |
 | `Cmd+Shift+L` | 切换深色 / 浅色背景 |
+| `Cmd+,` | 打开 / 关闭毛玻璃参数窗口 |
 | `Cmd+=` / `Cmd++` | 放大终端字体 |
 | `Cmd+-` | 缩小终端字体 |
 | `Cmd+Q` | 退出 |
@@ -116,17 +161,27 @@ cargo run
 
 ```
 src/
-  main.rs       窗口/事件循环、标签页、布局、输入、选择
-  terminal.rs   libghostty-vt FFI 包装 + 渲染快照
-  session.rs    PTY 会话（shell 进程 + 读写线程）
-  render.rs     wgpu 渲染器（场景 + 后处理）
-  font.rs       swash 字形光栅化与动态图集
-  input.rs      按键 → VT 字节序列
-  theme.rs      配色
+  main.rs        窗口/事件循环、标签页、布局、输入、选择
+  terminal.rs    libghostty-vt FFI 包装 + 渲染快照
+  session.rs     PTY 会话（shell 进程 + 读写线程）
+  render.rs      wgpu 渲染器（场景 + 叠加层 + 后处理）
+  frosted.rs     毛玻璃：材质参数 + GPU 资源 + 对外接口
+  history.rs     会话历史浮层（转录 / 检查点）
+  transcript.rs  Claude / Codex JSONL 与 OpenCode SQLite 解析
+  settings.rs    毛玻璃参数调试窗口（Cmd+,）
+  menu.rs        菜单模型（跨平台命令表）
+  native_menu.rs macOS 原生 NSMenu 绑定
+  popup_menu.rs  非 macOS 的自绘右键菜单
+  font.rs        swash 字形光栅化与动态图集
+  input.rs       按键 → VT 字节序列
+  theme.rs       配色
   shaders/
-    rect.wgsl   SDF 圆角矩形
-    text.wgsl   字形图集采样
-    post.wgsl   全屏色彩分级
+    rect.wgsl       SDF 圆角矩形
+    text.wgsl       灰度字形图集采样
+    text_color.wgsl 彩色字形图集采样（agent 图标）
+    blur.wgsl       毛玻璃：降采样 + 可分离高斯
+    glass.wgsl      毛玻璃：vibrancy 合成 + 边框/高光
+    post.wgsl       全屏色彩分级
 vendor/
   ghostty-vt.xcframework/   官方 libghostty-vt 1.0.3（macOS universal）
 assets/                     Info.plist、图标
@@ -151,6 +206,7 @@ scripts/bundle.sh           生成 dist/Lumen.app
 - 选择暂不支持双击选词/三击选行。
 - 点击定位目前只处理光标所在的单条可视输入行；跨软换行的多行命令暂不支持整段定位。
 - 点击定位依赖 zsh 的 OSC 133 集成；bash/fish 或其他 shell 下该功能自动禁用。
+- 毛玻璃是自绘近似材质（非系统 `NSVisualEffectView`），观感与原生材质仍有差异，可用 `Cmd+,` 调参。
 
 ## 参考与致谢
 

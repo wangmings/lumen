@@ -77,21 +77,8 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
 
     rect_pipeline: wgpu::RenderPipeline,
-    glass_pipeline: wgpu::RenderPipeline,
-    glass_layout: wgpu::BindGroupLayout,
-    glass_sampler: wgpu::Sampler,
-    glass_material_buf: wgpu::Buffer,
-    // Frosted glass runs on a quarter-resolution copy of the scene so the
-    // blur never has to fight full-resolution text.
-    down_pipeline: wgpu::RenderPipeline,
-    blur_pipeline: wgpu::RenderPipeline,
-    blur_layout: wgpu::BindGroupLayout,
-    blur_sampler: wgpu::Sampler,
-    /// Rewritable so the tuning window can change the blur radius live.
-    blur_h_buf: Option<wgpu::Buffer>,
-    blur_v_buf: Option<wgpu::Buffer>,
-    blur_low: (u32, u32),
-    glass: crate::glass::FrostedGlass,
+    /// The whole frosted-glass effect lives in one module.
+    glass: crate::frosted::GlassRenderer,
     text_pipeline: wgpu::RenderPipeline,
     color_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
@@ -109,15 +96,6 @@ pub struct Renderer {
     post_sampler: wgpu::Sampler,
     scene_tex: Option<wgpu::Texture>,
     scene_view: Option<wgpu::TextureView>,
-    backdrop_tex: Option<wgpu::Texture>,
-    backdrop_view: Option<wgpu::TextureView>,
-    blur_a_tex: Option<wgpu::Texture>,
-    blur_a_view: Option<wgpu::TextureView>,
-    blur_b_tex: Option<wgpu::Texture>,
-    blur_b_view: Option<wgpu::TextureView>,
-    down_bg: Option<wgpu::BindGroup>,
-    blur_h_bg: Option<wgpu::BindGroup>,
-    blur_v_bg: Option<wgpu::BindGroup>,
     post_bg: Option<wgpu::BindGroup>,
 
     width: u32,
@@ -241,10 +219,6 @@ impl Renderer {
 
         let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
         let scene_format = wgpu::TextureFormat::Rgba8Unorm;
-        // The blur targets keep 16-bit floats: a near-black glass over a
-        // smooth gradient shows 8-bit contour steps ("stair" banding)
-        // otherwise, even when the blur kernel itself is correct.
-        let blur_format = wgpu::TextureFormat::Rgba16Float;
         let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rect-pipeline"),
             layout: Some(&rect_layout),
@@ -280,200 +254,7 @@ impl Renderer {
             cache: None,
         });
 
-        let glass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("frosted-glass-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/glass.wgsl").into()),
-        });
-        let glass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("frosted-glass-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let glass_material_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frosted-glass-material"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let glass_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("frosted-glass-layout"),
-                bind_group_layouts: &[Some(&glass_layout)],
-                immediate_size: 0,
-            });
-        let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("frosted-glass-pipeline"),
-            layout: Some(&glass_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &glass_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<RectInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4
-                    ],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &glass_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: scene_format,
-                    blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let glass_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("frosted-glass-sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("separable-gaussian-blur"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blur.wgsl").into()),
-        });
-        let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("separable-blur-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("separable-blur-pipeline-layout"),
-            bind_group_layouts: &[Some(&blur_layout)],
-            immediate_size: 0,
-        });
-        let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("separable-blur-pipeline"),
-            layout: Some(&blur_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &blur_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &blur_shader,
-                entry_point: Some("fs_blur"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: blur_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let down_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("backdrop-downsample-pipeline"),
-            layout: Some(&blur_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &blur_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &blur_shader,
-                entry_point: Some("fs_down"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: blur_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let blur_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("separable-blur-sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
+        let glass = crate::frosted::GlassRenderer::new(&device, scene_format);
 
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas-sampler"),
@@ -743,18 +524,7 @@ impl Renderer {
             queue,
             config,
             rect_pipeline,
-            glass_pipeline,
-            glass_layout,
-            glass_sampler,
-            glass_material_buf,
-            down_pipeline,
-            blur_pipeline,
-            blur_layout,
-            blur_sampler,
-            blur_h_buf: None,
-            blur_v_buf: None,
-            blur_low: (1, 1),
-            glass: crate::glass::FrostedGlass::default(),
+            glass,
             text_pipeline,
             color_pipeline,
             post_pipeline,
@@ -769,15 +539,6 @@ impl Renderer {
             post_sampler,
             scene_tex: None,
             scene_view: None,
-            backdrop_tex: None,
-            backdrop_view: None,
-            blur_a_tex: None,
-            blur_a_view: None,
-            blur_b_tex: None,
-            blur_b_view: None,
-            down_bg: None,
-            blur_h_bg: None,
-            blur_v_bg: None,
             post_bg: None,
             width,
             height,
@@ -821,93 +582,10 @@ impl Renderer {
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let backdrop = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("frosted-backdrop-copy"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let backdrop_view = backdrop.create_view(&wgpu::TextureViewDescriptor::default());
-        // Eighth resolution: the downsample has to happen before the blur,
-        // otherwise terminal glyphs stay readable through the glass.
-        let low_w = width.div_ceil(8).max(1);
-        let low_h = height.div_ceil(8).max(1);
-        let make_low_target = |label| {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: low_w,
-                    height: low_h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-        };
-        let blur_a = make_low_target("frosted-blur-a");
-        let blur_a_view = blur_a.create_view(&wgpu::TextureViewDescriptor::default());
-        let blur_b = make_low_target("frosted-blur-b");
-        let blur_b_view = blur_b.create_view(&wgpu::TextureViewDescriptor::default());
-        let blur_uniform = |size: [f32; 4], dir: [f32; 4], label| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: bytemuck::bytes_of(&BlurUniform { size, dir }),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                })
-        };
-        let down_buf = blur_uniform(
-            [low_w as f32, low_h as f32, width as f32, height as f32],
-            [0.0; 4],
-            "backdrop-downsample-uniform",
-        );
-        let kernel = self.glass.kernel_radius();
-        let blur_h_buf = blur_uniform(
-            [low_w as f32, low_h as f32, low_w as f32, low_h as f32],
-            [1.0, 0.0, kernel, 0.0],
-            "blur-horizontal-uniform",
-        );
-        let blur_v_buf = blur_uniform(
-            [low_w as f32, low_h as f32, low_w as f32, low_h as f32],
-            [0.0, 1.0, kernel, 0.0],
-            "blur-vertical-uniform",
-        );
-        let make_blur_bg = |uniform: &wgpu::Buffer, source: &wgpu::TextureView, label| {
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.blur_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(source),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.blur_sampler),
-                    },
-                ],
-            })
-        };
-        let down_bg = make_blur_bg(&down_buf, &backdrop_view, "backdrop-downsample-bg");
-        let blur_h_bg = make_blur_bg(&blur_h_buf, &blur_a_view, "blur-horizontal-bg");
-        let blur_v_bg = make_blur_bg(&blur_v_buf, &blur_b_view, "blur-vertical-bg");
+        // The frosted-glass module owns its own downsample/blur targets.
+        self.glass
+            .resize(&self.device, &self.screen_buf, width, height);
+
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post-bg"),
             layout: &self.post_layout,
@@ -928,69 +606,12 @@ impl Renderer {
         });
         self.scene_tex = Some(tex);
         self.scene_view = Some(view);
-        self.backdrop_tex = Some(backdrop);
-        self.backdrop_view = Some(backdrop_view);
-        self.blur_h_buf = Some(blur_h_buf);
-        self.blur_v_buf = Some(blur_v_buf);
-        self.blur_low = (low_w, low_h);
-        self.blur_a_tex = Some(blur_a);
-        self.blur_a_view = Some(blur_a_view);
-        self.blur_b_tex = Some(blur_b);
-        self.blur_b_view = Some(blur_b_view);
-        self.down_bg = Some(down_bg);
-        self.blur_h_bg = Some(blur_h_bg);
-        self.blur_v_bg = Some(blur_v_bg);
         self.post_bg = Some(bg);
     }
 
     /// Update the live material parameters (used by the tuning window).
-    pub fn set_glass(&mut self, glass: crate::glass::FrostedGlass) {
-        self.glass = glass;
-        self.write_glass_material();
-        self.write_blur_kernel();
-    }
-
-    fn write_glass_material(&self) {
-        let g = self.glass;
-        self.queue.write_buffer(
-            &self.glass_material_buf,
-            0,
-            bytemuck::bytes_of(&[
-                g.saturation,
-                g.brightness,
-                g.contrast,
-                g.highlight_opacity,
-                g.glow,
-                0.0,
-                0.0,
-                0.0,
-            ]),
-        );
-    }
-
-    fn write_blur_kernel(&self) {
-        let (Some(h), Some(v)) = (&self.blur_h_buf, &self.blur_v_buf) else {
-            return;
-        };
-        let (low_w, low_h) = self.blur_low;
-        let size = [low_w as f32, low_h as f32, low_w as f32, low_h as f32];
-        let kernel = self.glass.kernel_radius();
-        self.queue.write_buffer(
-            h,
-            0,
-            bytemuck::bytes_of(&BlurUniform {
-                size,
-                dir: [1.0, 0.0, kernel, 0.0],
-            }),
-        );
-        self.queue.write_buffer(
-            v,
-            0,
-            bytemuck::bytes_of(&BlurUniform {
-                size,
-                dir: [0.0, 1.0, kernel, 0.0],
-            }),
-        );
+    pub fn set_glass(&mut self, params: crate::frosted::FrostedGlass) {
+        self.glass.set_params(&self.queue, params);
     }
 
     pub fn width(&self) -> u32 {
@@ -1080,27 +701,8 @@ impl Renderer {
         {
             return;
         }
-        let (
-            Some(scene_view),
-            Some(scene_tex),
-            Some(backdrop_tex),
-            Some(blur_a_view),
-            Some(blur_b_view),
-            Some(down_bg),
-            Some(blur_h_bg),
-            Some(blur_v_bg),
-            Some(post_bg),
-        ) = (
-            &self.scene_view,
-            &self.scene_tex,
-            &self.backdrop_tex,
-            &self.blur_a_view,
-            &self.blur_b_view,
-            &self.down_bg,
-            &self.blur_h_bg,
-            &self.blur_v_bg,
-            &self.post_bg,
-        )
+        let (Some(scene_view), Some(scene_tex), Some(post_bg)) =
+            (&self.scene_view, &self.scene_tex, &self.post_bg)
         else {
             return;
         };
@@ -1132,32 +734,6 @@ impl Renderer {
         let has_glass = overlay_rects
             .first()
             .is_some_and(|rect| rect.params[3] > 0.5);
-        self.write_glass_material();
-        let glass_bg = has_glass.then(|| {
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("frosted-glass-bg"),
-                layout: &self.glass_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.screen_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(blur_a_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.glass_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.glass_material_buf.as_entire_binding(),
-                    },
-                ],
-            })
-        });
-
         // A freshly mapped window reports Outdated on its first frame. Retry
         // once after reconfiguring so the window is painted immediately
         // instead of staying blank until the next input event.
@@ -1228,66 +804,8 @@ impl Renderer {
         }
 
         if has_glass {
-            enc.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: scene_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: backdrop_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            for (label, target, bind_group, pipeline) in [
-                (
-                    "backdrop-downsample-pass",
-                    blur_a_view,
-                    down_bg,
-                    &self.down_pipeline,
-                ),
-                (
-                    "blur-horizontal-pass",
-                    blur_b_view,
-                    blur_h_bg,
-                    &self.blur_pipeline,
-                ),
-                (
-                    "blur-vertical-pass",
-                    blur_a_view,
-                    blur_v_bg,
-                    &self.blur_pipeline,
-                ),
-            ] {
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, bind_group, &[]);
-                pass.draw(0..3, 0..1);
-            }
+            self.glass
+                .blur(&mut enc, scene_tex, self.width, self.height);
         }
 
         {
@@ -1308,15 +826,11 @@ impl Renderer {
                 multiview_mask: None,
             });
             // Overlays (menus, toasts) are drawn after the terminal text so
-            // they stay opaque on top of everything behind them.
-            // The first history overlay rectangle is the popover backdrop;
-            // sample the already-rendered scene through a frosted-glass pass.
-            if let (Some(buf), Some(glass_rect)) = (&overlay_rect_buf, overlay_rects.first()) {
-                if glass_rect.params[0] > 0.0 && glass_rect.params[3] > 0.5 {
-                    pass.set_pipeline(&self.glass_pipeline);
-                    pass.set_bind_group(0, glass_bg.as_ref().unwrap(), &[]);
-                    pass.set_vertex_buffer(0, buf.slice(..));
-                    pass.draw(0..6, 0..1);
+            // they stay opaque on top of everything behind them. The first
+            // overlay rect is the glass surface; the frosted module paints it.
+            if has_glass {
+                if let Some(buf) = &overlay_rect_buf {
+                    self.glass.draw(&mut pass, buf);
                 }
             }
             if let Some(buf) = &overlay_rect_buf {

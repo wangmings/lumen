@@ -6,7 +6,7 @@ use winit::keyboard::{Key, NamedKey};
 
 use crate::transcript::{LoadState, Role};
 use crate::{
-    agent_from_kind, clip_rects_rect, clip_texts_rect, draw_scroll_thumb, glass::FrostedGlass,
+    agent_from_kind, clip_rects_rect, clip_texts_rect, draw_scroll_thumb, frosted::FrostedGlass,
     push_text, push_text_bold, scrollbar_alpha, scrollbar_grab, scrollbar_offset_for, FontSet,
     Icon, Layout, RectInstance, ScrollDrag, ScrollbarGeom, ScrollbarPaint, TextInstance, Theme,
     VaultRow, SCROLLBAR_HIDE_DELAY,

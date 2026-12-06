@@ -2,7 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod font;
-mod glass;
+mod frosted;
 mod history;
 mod input;
 mod menu;
@@ -776,7 +776,7 @@ struct Lumen {
     /// Session history popover.
     history: Option<history::Panel>,
     /// Live frosted-glass material, tuned from the Cmd+, window.
-    glass_params: glass::FrostedGlass,
+    glass_params: frosted::FrostedGlass,
     /// Separate material-tuning window.
     settings: Option<settings::SettingsWindow>,
     next_history_request: u64,
@@ -912,7 +912,7 @@ impl Lumen {
             popup: None,
             history: None,
             next_history_request: 0,
-            glass_params: glass::FrostedGlass::default(),
+            glass_params: frosted::FrostedGlass::default(),
             settings: None,
             rename: None,
             sidebar_collapsed: false,

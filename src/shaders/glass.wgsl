@@ -124,3 +124,4 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
 
     return vec4<f32>(rgb, coverage);
 }
+

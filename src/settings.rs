@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use winit::window::Window;
 
-use crate::glass::FrostedGlass;
+use crate::frosted::FrostedGlass;
 use crate::render::Renderer;
 use crate::{push_text, FontSet, RectInstance, TextInstance, Theme};
 
